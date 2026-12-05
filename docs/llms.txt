@@ -1,0 +1,25 @@
+# CloudCache
+
+> CloudCache is a content-addressed lazy dependency cache backed by Cloudflare Workers and R2. It mounts dependency trees such as `node_modules` over rootless NFSv3 (macOS) or FUSE (Linux), fetching only the 3–9% of files your tools actually open, while keeping local SSD usage under a hard LRU cap. A 194,000-file `node_modules` mounts in about 2 seconds instead of a 90-second install.
+
+Each user or team deploys their own backend (a Worker plus an R2 bucket) to their own Cloudflare account with the `cf` CLI. Machines point the `cloudcache` CLI at it, and transparent shims make `pnpm install` and `bun install` mount a cached tree on a hit, or run the real install and push it to R2 on a miss.
+
+To set someone up, fetch the setup guide below and follow it. It starts by asking whether the cache is for the user alone (Bearer token) or for their team (Cloudflare Access).
+
+## Setup
+
+- [Setup guide](https://cloudcache.leostera.dev/setup.md): step-by-step instructions for agents and humans to deploy a backend, install the CLI, configure a machine, and install the shims
+
+## Docs
+
+- [README](https://github.com/leostera/cloudcache/blob/main/README.md): overview, quick start, benchmarks, and verification approach
+- [RFD 0001: CloudCache](https://github.com/leostera/cloudcache/blob/main/docs/rfds/RFD0001-cloudcache.md): architecture, the `CCFS0003` wire format, and tradeoffs
+
+## Packages
+
+- [cloudcache on crates.io](https://crates.io/crates/cloudcache): the CLI and background daemon (`cargo install cloudcache --locked`)
+- [cloudcache-cli on npm](https://www.npmjs.com/package/cloudcache-cli): scaffolds a backend project (`npx cloudcache-cli create`)
+
+## Optional
+
+- [Source code](https://github.com/leostera/cloudcache): Rust crates, the Worker, specs, and conformance tests

@@ -10,7 +10,7 @@ export default defineConfig(({ isPreview }) => ({
     workersDev: false,
     previewUrls: false,
     observability: { enabled: true },
-    assets: { runWorkerFirst: ["/llms.txt"] },
+    assets: { runWorkerFirst: ["/llms.txt", "/setup.md"] },
     env: {
       ASSETS: bindings.assets(),
     },
