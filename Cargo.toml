@@ -12,6 +12,7 @@ homepage = "https://cloudcache.leostera.dev"
 readme = "README.md"
 keywords = ["cache", "cloudflare", "r2", "vfs", "build"]
 categories = ["command-line-utilities", "development-tools", "filesystem"]
+include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 [dependencies]
 anyhow = "1"
