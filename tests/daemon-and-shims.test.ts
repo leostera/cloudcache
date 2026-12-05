@@ -47,6 +47,8 @@ describe("cloudcache background daemon + lockfile-keyed shims", () => {
     const baseEnv = {
       CLOUDCACHE_SOCKET: sockPath,
       CLOUDCACHE_CONFIG: cfgPath,
+      // Refresh mounted trees' leases every second instead of every 6 hours.
+      CLOUDCACHE_LEASE_SECS: "1",
     };
 
     try {
@@ -110,6 +112,19 @@ echo 'export const greeting = "hello from cloudcache";' > node_modules/demo-pkg/
       // Reading from Repo B's mounted node_modules lazily fetches + serves exact bytes!
       const content = await readFile(join(repoB, "node_modules/demo-pkg/index.js"), "utf8");
       expect(content).toBe('export const greeting = "hello from cloudcache";\n');
+
+      // While Repo B stays mounted, the daemon keeps looking its tree up, so retention keeps it.
+      const hitsOf = async () => {
+        const res = await fetch(`${apiUrl}/stats`, { headers: { authorization: `Bearer ${TEST_TOKEN}` } });
+        const stats = (await res.json()) as { trees: { hits: number }[] };
+        return stats.trees[0]?.hits ?? 0;
+      };
+      const hitsAfterMount = await hitsOf();
+      const deadline = Date.now() + 15_000;
+      while ((await hitsOf()) <= hitsAfterMount && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      expect(await hitsOf()).toBeGreaterThan(hitsAfterMount);
 
       // Daemon status reports active mount + shared cache stats.
       const statusRes = await runBin(CLOUDCACHE_BIN, ["status", "--json"], { env: baseEnv });
