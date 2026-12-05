@@ -44,7 +44,12 @@ pub fn find_real_binary(tool: &str, shim_dir: &Path) -> Result<PathBuf> {
 /// - If the tree for this project's key exists on the remote, lazily mounts it at the recipe's
 ///   output directory via the background daemon and runs the recipe's fixup, skipping the install.
 /// - Otherwise prepares, runs the real install, then ingests and pushes the output directory.
-pub async fn sync_tree(tool: &str, project_dir: &Path, extra_args: &[String], no_push: bool) -> Result<()> {
+pub async fn sync_tree(
+    tool: &str,
+    project_dir: &Path,
+    extra_args: &[String],
+    no_push: bool,
+) -> Result<()> {
     let recipe = recipes::recipe_for(tool)?;
     let cfg = Config::load()?;
     let shim_dir = default_shim_dir()?;
@@ -68,10 +73,16 @@ pub async fn sync_tree(tool: &str, project_dir: &Path, extra_args: &[String], no
     let output = project_dir.join(recipe.output_dir);
     let uv = find("uv");
 
-    if remote_manifest_exists(&remote_url, &auth, &key.name).await.unwrap_or(false) {
+    if remote_manifest_exists(&remote_url, &auth, &key.name)
+        .await
+        .unwrap_or(false)
+    {
         match mount_hit(recipe, project_dir, &key, &output, uv.as_deref()).await {
             Ok(()) => return Ok(()),
-            Err(e) => eprintln!("cloudcache: hit {} unusable ({e:#}), falling back to `{tool}`", key.name),
+            Err(e) => eprintln!(
+                "cloudcache: hit {} unusable ({e:#}), falling back to `{tool}`",
+                key.name
+            ),
         }
     }
 
@@ -89,22 +100,48 @@ pub async fn sync_tree(tool: &str, project_dir: &Path, extra_args: &[String], no
         );
         return Ok(());
     }
-    let cache_dir = cfg.cache_dir.clone().unwrap_or(Config::default_cache_dir()?);
+    let cache_dir = cfg
+        .cache_dir
+        .clone()
+        .unwrap_or(Config::default_cache_dir()?);
     let stage_store = cache_dir.join("stage-blobs");
-    let manifest_path = cache_dir.join("manifests").join(format!("{}.ccfs", key.name));
-    eprintln!("cloudcache: packing + pushing {} as {}...", output.display(), key.name);
+    let manifest_path = cache_dir
+        .join("manifests")
+        .join(format!("{}.ccfs", key.name));
+    eprintln!(
+        "cloudcache: packing + pushing {} as {}...",
+        output.display(),
+        key.name
+    );
     ingest_dir(&output, &stage_store, &manifest_path, true, true)?;
-    push_manifest(&manifest_path, &stage_store, &remote_url, &auth, Some(&key.name), 64).await?;
+    push_manifest(
+        &manifest_path,
+        &stage_store,
+        &remote_url,
+        &auth,
+        Some(&key.name),
+        64,
+    )
+    .await?;
     let _ = fs::remove_dir_all(&stage_store);
     Ok(())
 }
 
 /// Mounts a hit through the daemon and runs the recipe's fixup; unmounts again if it fails.
-async fn mount_hit(recipe: &Recipe, project_dir: &Path, key: &CacheKey, output: &Path, uv: Option<&Path>) -> Result<()> {
+async fn mount_hit(
+    recipe: &Recipe,
+    project_dir: &Path,
+    key: &CacheKey,
+    output: &Path,
+    uv: Option<&Path>,
+) -> Result<()> {
     eprintln!(
         "cloudcache: HIT {} (from {}) -> lazy mounting {}",
         key.name,
-        key.key_file.file_name().unwrap_or_default().to_string_lossy(),
+        key.key_file
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
         output.display()
     );
     let sock = ensure_daemon_running().await?;
@@ -123,7 +160,13 @@ async fn mount_hit(recipe: &Recipe, project_dir: &Path, key: &CacheKey, output: 
         other => bail!("unexpected daemon response: {other:?}"),
     }
     if let Err(e) = recipes::after_mount(recipe, project_dir, key, uv) {
-        let _ = send_request(&sock, &DaemonReq::Unmount { mountpoint: output.to_path_buf() }).await;
+        let _ = send_request(
+            &sock,
+            &DaemonReq::Unmount {
+                mountpoint: output.to_path_buf(),
+            },
+        )
+        .await;
         return Err(e);
     }
     Ok(())

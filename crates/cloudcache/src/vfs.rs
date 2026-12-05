@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use async_trait::async_trait;
 use nfsserve::nfs::{
-    fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_mode3,
-    set_mtime, set_size3, specdata3,
+    fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_mode3, set_mtime,
+    set_size3, specdata3,
 };
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use parking_lot::{Mutex, RwLock};
@@ -169,7 +169,9 @@ impl CloudCacheFs {
 
         let (uid, gid) = current_uid_gid();
         let stats = FsStats::default();
-        stats.total_files_in_tree.store(file_count, Ordering::Relaxed);
+        stats
+            .total_files_in_tree
+            .store(file_count, Ordering::Relaxed);
         stats
             .logical_tree_bytes
             .store(logical_bytes, Ordering::Relaxed);
@@ -321,7 +323,13 @@ impl CloudCacheFs {
                 .ensure_local(blob_hash, encoding)
                 .await
                 .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            if blob_offset == 0 && tokio::fs::metadata(&src).await.map(|m| m.len()).unwrap_or(0) == size {
+            if blob_offset == 0
+                && tokio::fs::metadata(&src)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+                    == size
+            {
                 tokio::fs::copy(&src, &tmp)
                     .await
                     .map_err(|_| nfsstat3::NFS3ERR_IO)?;
@@ -404,7 +412,9 @@ impl NFSFileSystem for CloudCacheFs {
             return Ok(dir.parent_id);
         }
         match &dir.kind {
-            InodeKind::Dir { children } => children.get(name).copied().ok_or(nfsstat3::NFS3ERR_NOENT),
+            InodeKind::Dir { children } => {
+                children.get(name).copied().ok_or(nfsstat3::NFS3ERR_NOENT)
+            }
             _ => Err(nfsstat3::NFS3ERR_NOTDIR),
         }
     }
@@ -448,7 +458,12 @@ impl NFSFileSystem for CloudCacheFs {
         Ok(self.inode_attr(inode))
     }
 
-    async fn read(&self, id: fileid3, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
+    async fn read(
+        &self,
+        id: fileid3,
+        offset: u64,
+        count: u32,
+    ) -> Result<(Vec<u8>, bool), nfsstat3> {
         self.stats.reads.fetch_add(1, Ordering::Relaxed);
         self.stats.unique_files_read.lock().insert(id);
 
@@ -487,10 +502,11 @@ impl NFSFileSystem for CloudCacheFs {
                 if size == 0 || offset >= size {
                     return Ok((Vec::new(), true));
                 }
-                let data = tokio::task::spawn_blocking(move || read_file_range(&path, offset, count))
-                    .await
-                    .map_err(|_| nfsstat3::NFS3ERR_IO)?
-                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                let data =
+                    tokio::task::spawn_blocking(move || read_file_range(&path, offset, count))
+                        .await
+                        .map_err(|_| nfsstat3::NFS3ERR_IO)?
+                        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
                 let eof = offset + data.len() as u64 >= size;
                 Ok((data, eof))
             }
@@ -725,9 +741,7 @@ impl NFSFileSystem for CloudCacheFs {
                     ..
                 }) => {
                     *mtime = now_nfstime();
-                    children
-                        .remove(from_name)
-                        .ok_or(nfsstat3::NFS3ERR_NOENT)?
+                    children.remove(from_name).ok_or(nfsstat3::NFS3ERR_NOENT)?
                 }
                 Some(_) => return Err(nfsstat3::NFS3ERR_NOTDIR),
                 None => return Err(nfsstat3::NFS3ERR_NOENT),

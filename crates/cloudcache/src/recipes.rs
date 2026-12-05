@@ -95,7 +95,10 @@ pub const RECIPES: &[Recipe] = &[
 pub fn recipe_for(tool: &str) -> Result<&'static Recipe> {
     RECIPES.iter().find(|r| r.tool == tool).with_context(|| {
         let known: Vec<_> = RECIPES.iter().map(|r| r.tool).collect();
-        format!("unknown tool `{tool}`; supported tools: {}", known.join(", "))
+        format!(
+            "unknown tool `{tool}`; supported tools: {}",
+            known.join(", ")
+        )
     })
 }
 
@@ -116,7 +119,11 @@ pub struct CacheKey {
 
 /// Runs `program args…` in `cwd` and returns trimmed stdout, or `None` if it fails.
 fn output_of(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
-    let out = Command::new(program).args(args).current_dir(cwd).output().ok()?;
+    let out = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -126,29 +133,46 @@ fn output_of(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
 
 /// Runs the recipe's probe. `find` resolves a tool name to its real binary (skipping shims).
 /// Returns `None` when the tool's own runtime is missing, so the install should pass through.
-pub fn run_probe(probe: Probe, project_dir: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Option<ProbeResult> {
+pub fn run_probe(
+    probe: Probe,
+    project_dir: &Path,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Option<ProbeResult> {
     match probe {
         Probe::NodeAbi => {
             let value = find("node")
                 .and_then(|node| output_of(&node, &["-p", "process.versions.modules"], project_dir))
                 .map_or_else(|| "no-node".to_owned(), |abi| format!("node-abi-{abi}"));
-            Some(ProbeResult { value, interpreter: None })
+            Some(ProbeResult {
+                value,
+                interpreter: None,
+            })
         }
         Probe::Python => {
             let uv = find("uv")?;
             let interpreter = PathBuf::from(output_of(&uv, &["python", "find"], project_dir)?);
             let tag = output_of(
                 &interpreter,
-                &["-c", "import sys, sysconfig; print(sys.implementation.cache_tag, sysconfig.get_platform())"],
+                &[
+                    "-c",
+                    "import sys, sysconfig; print(sys.implementation.cache_tag, sysconfig.get_platform())",
+                ],
                 project_dir,
             )?;
-            Some(ProbeResult { value: tag, interpreter: Some(interpreter) })
+            Some(ProbeResult {
+                value: tag,
+                interpreter: Some(interpreter),
+            })
         }
     }
 }
 
 /// Computes the key from the first key file present and the probe result.
-pub fn cache_key(recipe: &Recipe, project_dir: &Path, probe: ProbeResult) -> Result<Option<CacheKey>> {
+pub fn cache_key(
+    recipe: &Recipe,
+    project_dir: &Path,
+    probe: ProbeResult,
+) -> Result<Option<CacheKey>> {
     for name in recipe.key_files {
         let path = project_dir.join(name);
         if !path.is_file() {
@@ -169,7 +193,11 @@ pub fn cache_key(recipe: &Recipe, project_dir: &Path, probe: ProbeResult) -> Res
             std::env::consts::ARCH,
             &hex[..16]
         );
-        return Ok(Some(CacheKey { name: key, key_file: path, probe }));
+        return Ok(Some(CacheKey {
+            name: key,
+            key_file: path,
+            probe,
+        }));
     }
     Ok(None)
 }
@@ -180,7 +208,8 @@ pub fn venv_is_relocatable(venv: &Path) -> bool {
         .map(|cfg| {
             cfg.lines().any(|line| {
                 let mut kv = line.splitn(2, '=');
-                kv.next().map(str::trim) == Some("relocatable") && kv.next().map(str::trim) == Some("true")
+                kv.next().map(str::trim) == Some("relocatable")
+                    && kv.next().map(str::trim) == Some("true")
             })
         })
         .unwrap_or(false)
@@ -188,7 +217,12 @@ pub fn venv_is_relocatable(venv: &Path) -> bool {
 
 /// Runs the recipe's preparation before the real install. Returns whether the result may be
 /// published (a venv that was not created relocatable is kept local).
-pub fn prepare(recipe: &Recipe, project_dir: &Path, key: &CacheKey, uv: Option<&Path>) -> Result<bool> {
+pub fn prepare(
+    recipe: &Recipe,
+    project_dir: &Path,
+    key: &CacheKey,
+    uv: Option<&Path>,
+) -> Result<bool> {
     match recipe.prepare {
         Prepare::Nothing => Ok(true),
         Prepare::RelocatableVenv => {
@@ -198,7 +232,8 @@ pub fn prepare(recipe: &Recipe, project_dir: &Path, key: &CacheKey, uv: Option<&
             }
             let uv = uv.context("uv not found on PATH")?;
             let mut cmd = Command::new(uv);
-            cmd.args(["venv", "--relocatable", "--quiet"]).current_dir(project_dir);
+            cmd.args(["venv", "--relocatable", "--quiet"])
+                .current_dir(project_dir);
             if let Some(python) = &key.probe.interpreter {
                 cmd.arg("--python").arg(python);
             }
@@ -213,13 +248,19 @@ pub fn prepare(recipe: &Recipe, project_dir: &Path, key: &CacheKey, uv: Option<&
 }
 
 /// Runs the recipe's fixup after a hit was mounted at `project_dir/output_dir`.
-pub fn after_mount(recipe: &Recipe, project_dir: &Path, key: &CacheKey, uv: Option<&Path>) -> Result<()> {
+pub fn after_mount(
+    recipe: &Recipe,
+    project_dir: &Path,
+    key: &CacheKey,
+    uv: Option<&Path>,
+) -> Result<()> {
     match recipe.after_mount {
         AfterMount::Nothing => Ok(()),
         AfterMount::RelinkInterpreter => {
             let uv = uv.context("uv not found on PATH")?;
             let mut cmd = Command::new(uv);
-            cmd.args(["venv", "--allow-existing", "--relocatable", "--quiet"]).current_dir(project_dir);
+            cmd.args(["venv", "--allow-existing", "--relocatable", "--quiet"])
+                .current_dir(project_dir);
             if let Some(python) = &key.probe.interpreter {
                 cmd.arg("--python").arg(python);
             }
@@ -277,7 +318,10 @@ mod tests {
     use super::*;
 
     fn probe(value: &str) -> ProbeResult {
-        ProbeResult { value: value.to_owned(), interpreter: None }
+        ProbeResult {
+            value: value.to_owned(),
+            interpreter: None,
+        }
     }
 
     #[test]
@@ -293,18 +337,42 @@ mod tests {
     fn key_changes_with_the_lockfile_and_the_probe_and_keeps_its_shape() {
         let dir = tempfile::tempdir().unwrap();
         let pnpm = recipe_for("pnpm").unwrap();
-        assert!(cache_key(pnpm, dir.path(), probe("node-abi-127")).unwrap().is_none());
+        assert!(
+            cache_key(pnpm, dir.path(), probe("node-abi-127"))
+                .unwrap()
+                .is_none()
+        );
 
-        fs::write(dir.path().join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
-        let a = cache_key(pnpm, dir.path(), probe("node-abi-127")).unwrap().unwrap().name;
-        let b = cache_key(pnpm, dir.path(), probe("node-abi-137")).unwrap().unwrap().name;
-        fs::write(dir.path().join("pnpm-lock.yaml"), "lockfileVersion: '9.1'\n").unwrap();
-        let c = cache_key(pnpm, dir.path(), probe("node-abi-127")).unwrap().unwrap().name;
+        fs::write(
+            dir.path().join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n",
+        )
+        .unwrap();
+        let a = cache_key(pnpm, dir.path(), probe("node-abi-127"))
+            .unwrap()
+            .unwrap()
+            .name;
+        let b = cache_key(pnpm, dir.path(), probe("node-abi-137"))
+            .unwrap()
+            .unwrap()
+            .name;
+        fs::write(
+            dir.path().join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.1'\n",
+        )
+        .unwrap();
+        let c = cache_key(pnpm, dir.path(), probe("node-abi-127"))
+            .unwrap()
+            .unwrap()
+            .name;
 
         assert_ne!(a, b, "a different Node ABI must not share a tree");
         assert_ne!(a, c, "a different lockfile must not share a tree");
         let prefix = format!("pnpm-{}-{}-", std::env::consts::OS, std::env::consts::ARCH);
-        assert!(a.starts_with(&prefix) && a.len() == prefix.len() + 16, "{a}");
+        assert!(
+            a.starts_with(&prefix) && a.len() == prefix.len() + 16,
+            "{a}"
+        );
     }
 
     #[test]
@@ -312,7 +380,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("bun.lockb"), b"binary").unwrap();
         fs::write(dir.path().join("bun.lock"), "text").unwrap();
-        let key = cache_key(recipe_for("bun").unwrap(), dir.path(), probe("no-node")).unwrap().unwrap();
+        let key = cache_key(recipe_for("bun").unwrap(), dir.path(), probe("no-node"))
+            .unwrap()
+            .unwrap();
         assert!(key.key_file.ends_with("bun.lock"));
     }
 
@@ -320,9 +390,17 @@ mod tests {
     fn relocatable_venvs_are_recognised_from_pyvenv_cfg() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!venv_is_relocatable(dir.path()));
-        fs::write(dir.path().join("pyvenv.cfg"), "home = /x\nrelocatable = false\n").unwrap();
+        fs::write(
+            dir.path().join("pyvenv.cfg"),
+            "home = /x\nrelocatable = false\n",
+        )
+        .unwrap();
         assert!(!venv_is_relocatable(dir.path()));
-        fs::write(dir.path().join("pyvenv.cfg"), "home = /x\nrelocatable = true\n").unwrap();
+        fs::write(
+            dir.path().join("pyvenv.cfg"),
+            "home = /x\nrelocatable = true\n",
+        )
+        .unwrap();
         assert!(venv_is_relocatable(dir.path()));
     }
 

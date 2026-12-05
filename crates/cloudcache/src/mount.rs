@@ -142,8 +142,16 @@ impl MountedTree {
 /// without root; anything else falls back to `umount`.
 #[cfg(target_os = "linux")]
 pub fn unmount_path(mountpoint: &Path) -> Result<()> {
-    for (bin, args) in [("fusermount3", &["-u"][..]), ("fusermount", &["-u"][..]), ("umount", &[][..])] {
-        if let Ok(status) = Command::new(bin).args(args).arg(mountpoint).stderr(std::process::Stdio::null()).status()
+    for (bin, args) in [
+        ("fusermount3", &["-u"][..]),
+        ("fusermount", &["-u"][..]),
+        ("umount", &[][..]),
+    ] {
+        if let Ok(status) = Command::new(bin)
+            .args(args)
+            .arg(mountpoint)
+            .stderr(std::process::Stdio::null())
+            .status()
             && status.success()
         {
             return Ok(());

@@ -135,7 +135,11 @@ fn loom_tokio_async_singleflight_deduplicates_and_cleans_up() {
 
         assert_eq!(remote_fetches.load(Ordering::SeqCst), 1);
         assert!(lru.lock().contains(&target));
-        assert_eq!(sf.inflight_len(), 0, "singleflight leaked an inflight entry");
+        assert_eq!(
+            sf.inflight_len(),
+            0,
+            "singleflight leaked an inflight entry"
+        );
     });
 }
 

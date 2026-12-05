@@ -171,16 +171,20 @@ impl BlobStore {
         let wire_size = wire_bytes.len() as u64;
         let local_bytes: Vec<u8> = match encoding {
             BlobEncoding::Raw => wire_bytes.to_vec(),
-            BlobEncoding::Zstd => tokio::task::spawn_blocking(move || {
-                zstd::stream::decode_all(&wire_bytes[..]).context("zstd decode blob")
-            })
-            .await??,
+            BlobEncoding::Zstd => {
+                tokio::task::spawn_blocking(move || {
+                    zstd::stream::decode_all(&wire_bytes[..]).context("zstd decode blob")
+                })
+                .await??
+            }
         };
         let local_size = local_bytes.len() as u64;
         self.write_local_blob(&local_path, &local_bytes).await?;
 
         self.stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
-        self.stats.remote_bytes.fetch_add(wire_size, Ordering::Relaxed);
+        self.stats
+            .remote_bytes
+            .fetch_add(wire_size, Ordering::Relaxed);
 
         let to_remove = {
             let mut lru = self.lru.lock();

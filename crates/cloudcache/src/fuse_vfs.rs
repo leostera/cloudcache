@@ -194,7 +194,8 @@ impl CloudCacheFuse {
                 .rt
                 .block_on(self.blobs.ensure_local(blob_hash, encoding))
                 .map_err(|_| libc::EIO)?;
-            let bytes = read_exact_slice(&src, blob_offset, size as usize).map_err(|_| libc::EIO)?;
+            let bytes =
+                read_exact_slice(&src, blob_offset, size as usize).map_err(|_| libc::EIO)?;
             fs::write(&tmp, &bytes).map_err(|_| libc::EIO)?;
         }
         let dst = self.dirty_dir.join(format!("{ino}"));
@@ -344,10 +345,14 @@ impl Filesystem for CloudCacheFuse {
                 blob_offset,
                 size: file_size,
             } => {
-                match self.rt.block_on(
-                    self.blobs
-                        .read_slice(blob_hash, encoding, blob_offset, file_size, off, size),
-                ) {
+                match self.rt.block_on(self.blobs.read_slice(
+                    blob_hash,
+                    encoding,
+                    blob_offset,
+                    file_size,
+                    off,
+                    size,
+                )) {
                     Ok(data) => reply.data(&data),
                     Err(_) => reply.error(libc::EIO),
                 }
@@ -380,7 +385,12 @@ impl Filesystem for CloudCacheFuse {
             }
         };
         let off = offset.max(0) as u64;
-        let Ok(file) = OpenOptions::new().write(true).create(true).truncate(false).open(&dst) else {
+        let Ok(file) = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&dst)
+        else {
             reply.error(libc::EIO);
             return;
         };
@@ -561,7 +571,13 @@ impl Filesystem for CloudCacheFuse {
         reply: ReplyEmpty,
     ) {
         let mut tree = self.tree.write();
-        match tree.rename(parent, name.as_bytes(), newparent, newname.as_bytes(), flags) {
+        match tree.rename(
+            parent,
+            name.as_bytes(),
+            newparent,
+            newname.as_bytes(),
+            flags,
+        ) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
@@ -591,7 +607,13 @@ impl FuseTree {
     }
 
     /// Adds a new node under `parent`, failing if the name is taken.
-    fn insert_new(&mut self, parent: u64, name: &[u8], mode: u32, kind: FuseNodeKind) -> Result<u64, i32> {
+    fn insert_new(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        mode: u32,
+        kind: FuseNodeKind,
+    ) -> Result<u64, i32> {
         let ino = self.next_ino;
         let children = self.children_mut(parent)?;
         if children.contains_key(name) {
@@ -639,7 +661,14 @@ impl FuseTree {
     }
 
     /// POSIX rename: replaces a file, or an empty directory, at the destination.
-    fn rename(&mut self, parent: u64, name: &[u8], newparent: u64, newname: &[u8], flags: u32) -> Result<(), i32> {
+    fn rename(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        newparent: u64,
+        newname: &[u8],
+        flags: u32,
+    ) -> Result<(), i32> {
         let ino = self.child(parent, name)?;
         self.children_mut(newparent)?;
         let is_dir = matches!(self.nodes[&ino].kind, FuseNodeKind::Dir { .. });
@@ -658,7 +687,9 @@ impl FuseTree {
                 return Ok(());
             }
             match (&self.nodes[&old].kind, is_dir) {
-                (FuseNodeKind::Dir { children }, true) if !children.is_empty() => return Err(libc::ENOTEMPTY),
+                (FuseNodeKind::Dir { children }, true) if !children.is_empty() => {
+                    return Err(libc::ENOTEMPTY);
+                }
                 (FuseNodeKind::Dir { .. }, false) => return Err(libc::EISDIR),
                 (FuseNodeKind::Dir { .. }, true) => {}
                 (_, true) => return Err(libc::ENOTDIR),

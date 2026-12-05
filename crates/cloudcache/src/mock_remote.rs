@@ -57,7 +57,10 @@ pub async fn run_mock_remote(store_dir: PathBuf, addr: SocketAddr, latency_ms: u
     }
 }
 
-async fn handle(req: Request<Incoming>, state: Arc<MockState>) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+async fn handle(
+    req: Request<Incoming>,
+    state: Arc<MockState>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
 

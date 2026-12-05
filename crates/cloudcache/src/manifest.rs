@@ -231,11 +231,14 @@ pub fn ingest_dir(
                 let rel = path.strip_prefix(source_dir)?.to_path_buf();
                 let group = package_group_key(&rel);
                 let entry_idx = entries.len();
-                small_groups.entry(group).or_default().push(PendingSmallFile {
-                    entry_idx,
-                    rel_path: rel,
-                    abs_path: path.to_path_buf(),
-                });
+                small_groups
+                    .entry(group)
+                    .or_default()
+                    .push(PendingSmallFile {
+                        entry_idx,
+                        rel_path: rel,
+                        abs_path: path.to_path_buf(),
+                    });
                 // Placeholder patched once its package pack is finalized.
                 EntryKind::File {
                     blob_hash: BlobHash::EMPTY,
@@ -244,8 +247,15 @@ pub fn ingest_dir(
                     size,
                 }
             } else {
-                let (hash, encoding, stored_size) =
-                    ingest_standalone_file(path, size, blob_store_dir, compress, &mut buf, &mut seen_blobs, &mut report)?;
+                let (hash, encoding, stored_size) = ingest_standalone_file(
+                    path,
+                    size,
+                    blob_store_dir,
+                    compress,
+                    &mut buf,
+                    &mut seen_blobs,
+                    &mut report,
+                )?;
                 let _ = stored_size;
                 EntryKind::File {
                     blob_hash: hash,
@@ -325,8 +335,8 @@ pub fn ingest_dir(
         };
 
         for f in files {
-            let data = fs::read(&f.abs_path)
-                .with_context(|| format!("read {}", f.abs_path.display()))?;
+            let data =
+                fs::read(&f.abs_path).with_context(|| format!("read {}", f.abs_path.display()))?;
             let actual_size = data.len() as u64;
             if !pack_bytes.is_empty() && pack_bytes.len() + data.len() > PACK_TARGET_BYTES {
                 flush_pack(
@@ -404,9 +414,8 @@ fn ingest_standalone_file(
         std::process::id(),
         report.file_count
     ));
-    let mut src = BufReader::new(
-        File::open(path).with_context(|| format!("open {}", path.display()))?,
-    );
+    let mut src =
+        BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?);
     let (compressed_bytes, hasher) = {
         struct HashingWriter<W: Write> {
             inner: W,
@@ -564,7 +573,8 @@ impl Manifest {
     }
 
     pub fn read_from_file(path: &Path) -> Result<Self> {
-        let mut file = File::open(path).with_context(|| format!("open manifest {}", path.display()))?;
+        let mut file =
+            File::open(path).with_context(|| format!("open manifest {}", path.display()))?;
         let mut peek = [0u8; 4];
         file.read_exact(&mut peek)?;
         drop(file);

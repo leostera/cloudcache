@@ -114,7 +114,11 @@ fn lease_interval() -> Duration {
 async fn refresh_leases(state: &Arc<Mutex<DaemonState>>) {
     let (remote, auth, names) = {
         let guard = state.lock().await;
-        let names: Vec<String> = guard.mounts.values().filter_map(|m| m.remote_name.clone()).collect();
+        let names: Vec<String> = guard
+            .mounts
+            .values()
+            .filter_map(|m| m.remote_name.clone())
+            .collect();
         (guard.remote.clone(), guard.auth.clone(), names)
     };
     let Some(remote) = remote else { return };
@@ -365,10 +369,7 @@ async fn handle_mount(
         if let Some(existing) = guard.mounts.get(&mp)
             && existing.label == label
         {
-            return Ok(format!(
-                "already mounted {} ({label})",
-                mp.display()
-            ));
+            return Ok(format!("already mounted {} ({label})", mp.display()));
         }
         (
             guard.remote.clone(),
@@ -419,9 +420,7 @@ fn normalize_path(p: &Path) -> PathBuf {
     if p.is_absolute() {
         p.to_path_buf()
     } else {
-        std::env::current_dir()
-            .unwrap_or_default()
-            .join(p)
+        std::env::current_dir().unwrap_or_default().join(p)
     }
 }
 
@@ -453,10 +452,7 @@ pub fn doctor(fix: bool) -> Result<()> {
     let cfg_path = Config::default_path()?;
     let cfg = Config::load()?;
     println!("config: {}", cfg_path.display());
-    println!(
-        "  remote: {}",
-        cfg.remote.as_deref().unwrap_or("<unset>")
-    );
+    println!("  remote: {}", cfg.remote.as_deref().unwrap_or("<unset>"));
     println!(
         "  auth:   {}",
         if cfg.resolved_token().is_some() {
@@ -517,7 +513,9 @@ pub fn doctor(fix: bool) -> Result<()> {
             }
         }
         if !sock_live && !fix {
-            println!("hint: run `cloudcache doctor --fix` to clean orphaned mounts and stale sockets.");
+            println!(
+                "hint: run `cloudcache doctor --fix` to clean orphaned mounts and stale sockets."
+            );
         }
     }
     Ok(())

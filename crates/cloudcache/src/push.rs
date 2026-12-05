@@ -221,11 +221,7 @@ async fn upload_one(
     Ok(())
 }
 
-pub async fn remote_manifest_exists(
-    remote_url: &str,
-    auth: &HttpAuth,
-    name: &str,
-) -> Result<bool> {
+pub async fn remote_manifest_exists(remote_url: &str, auth: &HttpAuth, name: &str) -> Result<bool> {
     let remote = remote_url.trim_end_matches('/');
     let url = format!("{remote}/m/{name}");
     let http = build_http_client(4, auth)?;

@@ -17,7 +17,11 @@ use cloudcache::mount::MountedTree;
 use cloudcache::{mock_remote, push, shim};
 
 #[derive(Parser)]
-#[command(name = "cloudcache", version, about = "Content-addressed lazy build cache over NFSv3/FUSE + Cloudflare R2")]
+#[command(
+    name = "cloudcache",
+    version,
+    about = "Content-addressed lazy build cache over NFSv3/FUSE + Cloudflare R2"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -562,7 +566,10 @@ async fn main() -> Result<()> {
                 "  files opened: {} / {} ({:.1}%)",
                 fs_stats.unique_files_read,
                 fs_stats.total_files_in_tree,
-                pct(fs_stats.unique_files_read as u64, fs_stats.total_files_in_tree),
+                pct(
+                    fs_stats.unique_files_read as u64,
+                    fs_stats.total_files_in_tree
+                ),
             );
             eprintln!(
                 "  remote fetched: {} blobs, {:.2} MiB / {:.1} MiB logical ({:.1}%)",
