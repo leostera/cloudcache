@@ -93,7 +93,9 @@ export function Dashboard(props: DashboardProps): ReactNode {
       <Tabs defaultValue="tools" className="cc-tabs">
         <TabsList aria-label="Usage">
           <TabsTab value="tools">Tools</TabsTab>
-          <TabsTab value="trees">Trees {trees.count}</TabsTab>
+          <TabsTab value="trees">
+            Trees <span className="cc-count">{trees.count}</span>
+          </TabsTab>
           <TabsTab value="collections">Collections</TabsTab>
         </TabsList>
         <TabsPanel value="tools">
