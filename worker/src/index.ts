@@ -1,3 +1,6 @@
+import { blake3 } from "@noble/hashes/blake3.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+
 interface Env {
   BUCKET: R2Bucket;
   CLOUDCACHE_TOKEN?: string;
@@ -71,7 +74,13 @@ export default {
         });
       }
       if (method === "PUT") {
-        await env.BUCKET.put(key, request.body);
+        // Enforce content-integrity.spock: verify blake3(body) == hash before committing to R2.
+        const body = new Uint8Array(await request.arrayBuffer());
+        const actual = bytesToHex(blake3(body));
+        if (actual !== hash) {
+          return new Response(`hash mismatch: expected ${hash}, got ${actual}`, { status: 400 });
+        }
+        await env.BUCKET.put(key, body);
         return new Response("ok", { status: 200 });
       }
       return new Response("method not allowed", { status: 405 });

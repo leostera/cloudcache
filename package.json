@@ -1,0 +1,21 @@
+{
+  "name": "cloudcache",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "specs:check": "spock test specs --no-cache",
+    "specs:prove": "sh specs/prove.sh",
+    "test:conformance": "vitest run",
+    "check": "bun run specs:check && bun run specs:prove && bun run test:conformance"
+  },
+  "dependencies": {
+    "@noble/hashes": "^1.8.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "miniflare": "5.20261006.1-alpha",
+    "spock-cli": "^0.12.0",
+    "vitest": "^4.1.7",
+    "vitest-spock": "^0.12.0"
+  }
+}

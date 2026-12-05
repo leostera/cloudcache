@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -51,6 +51,8 @@ pub struct CacheStatsSnapshot {
 struct LruState {
     entries: HashMap<BlobHash, (u64, u64)>, // hash -> (size, gen)
     queue: VecDeque<(BlobHash, u64)>,       // (hash, gen)
+    pinned: HashMap<BlobHash, u32>,         // active-read pin refcounts
+    confirmed_in_r2: HashSet<BlobHash>,     // blobs durable in R2 (eligible for eviction)
     next_gen: u64,
     total_bytes: u64,
 }
@@ -60,6 +62,8 @@ impl LruState {
         Self {
             entries: HashMap::new(),
             queue: VecDeque::new(),
+            pinned: HashMap::new(),
+            confirmed_in_r2: HashSet::new(),
             next_gen: 1,
             total_bytes: 0,
         }
@@ -77,34 +81,69 @@ impl LruState {
         }
     }
 
-    fn insert(&mut self, hash: BlobHash, size: u64) {
+    fn insert(&mut self, hash: BlobHash, size: u64, durable_in_r2: bool) {
         let g = self.next_gen;
         self.next_gen += 1;
         if let Some((old_size, _)) = self.entries.insert(hash, (size, g)) {
             self.total_bytes = self.total_bytes.saturating_sub(old_size);
         }
         self.total_bytes += size;
+        if durable_in_r2 {
+            self.confirmed_in_r2.insert(hash);
+        }
         self.queue.push_back((hash, g));
     }
 
-    fn evict_over(&mut self, max_bytes: u64, protect: Option<BlobHash>) -> Vec<(BlobHash, u64)> {
+    fn mark_confirmed_in_r2(&mut self, hash: BlobHash) {
+        self.confirmed_in_r2.insert(hash);
+    }
+
+    fn pin(&mut self, hash: BlobHash) {
+        *self.pinned.entry(hash).or_insert(0) += 1;
+    }
+
+    fn unpin(&mut self, hash: BlobHash) {
+        if let Some(count) = self.pinned.get_mut(&hash) {
+            if *count <= 1 {
+                self.pinned.remove(&hash);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn evict_over(
+        &mut self,
+        max_bytes: u64,
+        protect: Option<BlobHash>,
+        require_r2: bool,
+    ) -> Vec<(BlobHash, u64)> {
         let mut evicted = Vec::new();
+        let mut deferred = Vec::new();
         while self.total_bytes > max_bytes {
             let Some((hash, g)) = self.queue.pop_front() else {
                 break;
             };
-            if Some(hash) == protect {
-                continue;
-            }
             let Some(&(size, cur_gen)) = self.entries.get(&hash) else {
                 continue;
             };
             if cur_gen != g {
                 continue;
             }
+            // Never evict a protected blob, a pinned active-read blob, or an unconfirmed local write.
+            if Some(hash) == protect
+                || self.pinned.contains_key(&hash)
+                || (require_r2 && !self.confirmed_in_r2.contains(&hash))
+            {
+                deferred.push((hash, g));
+                continue;
+            }
             self.entries.remove(&hash);
             self.total_bytes = self.total_bytes.saturating_sub(size);
             evicted.push((hash, size));
+        }
+        for item in deferred {
+            self.queue.push_front(item);
         }
         evicted
     }
@@ -136,7 +175,7 @@ impl BlobStore {
                 continue;
             };
             if let Ok(meta) = entry.metadata() {
-                lru.insert(hash, meta.len());
+                lru.insert(hash, meta.len(), true);
             }
         }
         let http = build_http_client(64)?;
@@ -231,17 +270,10 @@ impl BlobStore {
 
         let to_remove = {
             let mut lru = self.lru.lock();
-            lru.insert(hash, size);
-            lru.evict_over(self.max_bytes, Some(hash))
+            lru.insert(hash, size, true);
+            lru.evict_over(self.max_bytes, Some(hash), self.remote_url.is_some())
         };
-        for (ev_hash, ev_size) in to_remove {
-            let p = self.path_for(&ev_hash);
-            let _ = tokio::fs::remove_file(&p).await;
-            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .evicted_bytes
-                .fetch_add(ev_size, Ordering::Relaxed);
-        }
+        self.remove_evicted(to_remove).await;
 
         {
             let mut map = self.inflight.lock();
@@ -256,7 +288,8 @@ impl BlobStore {
     }
 
     /// Read `[file_offset .. file_offset + count]` from a file stored inside `blob_hash`
-    /// at `[blob_offset .. blob_offset + file_size]`.
+    /// at `[blob_offset .. blob_offset + file_size]`, pinning the blob in the local LRU while
+    /// the read is in flight (enforcing `specs/lru-eviction-safety.spock`).
     pub async fn read_slice(
         &self,
         blob_hash: BlobHash,
@@ -268,10 +301,43 @@ impl BlobStore {
         if file_offset >= file_size {
             return Ok(Vec::new());
         }
-        let path = self.ensure_local(blob_hash).await?;
+        let path = self.ensure_local_pinned(blob_hash).await?;
+        struct UnpinGuard<'a> {
+            lru: &'a Mutex<LruState>,
+            hash: BlobHash,
+        }
+        impl Drop for UnpinGuard<'_> {
+            fn drop(&mut self) {
+                self.lru.lock().unpin(self.hash);
+            }
+        }
+        let _guard = UnpinGuard {
+            lru: &self.lru,
+            hash: blob_hash,
+        };
         let to_read = (file_size - file_offset).min(count as u64) as usize;
         let abs_offset = blob_offset + file_offset;
         tokio::task::spawn_blocking(move || read_exact_slice(&path, abs_offset, to_read)).await?
+    }
+
+    async fn ensure_local_pinned(&self, hash: BlobHash) -> Result<PathBuf> {
+        let local_path = self.path_for(&hash);
+        {
+            let mut lru = self.lru.lock();
+            if lru.touch(&hash) && local_path.exists() {
+                lru.pin(hash);
+                self.stats.local_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(local_path);
+            }
+        }
+        loop {
+            let path = self.ensure_local(hash).await?;
+            let mut lru = self.lru.lock();
+            if lru.touch(&hash) && path.exists() {
+                lru.pin(hash);
+                return Ok(path);
+            }
+        }
     }
 
     pub async fn store_bytes(self: &Arc<Self>, bytes: Vec<u8>) -> Result<BlobHash> {
@@ -281,19 +347,13 @@ impl BlobStore {
         if !local_path.exists() {
             self.write_local_blob(&local_path, &bytes).await?;
         }
+        let has_remote = self.remote_url.is_some();
         let to_remove = {
             let mut lru = self.lru.lock();
-            lru.insert(hash, size);
-            lru.evict_over(self.max_bytes, Some(hash))
+            lru.insert(hash, size, !has_remote);
+            lru.evict_over(self.max_bytes, Some(hash), has_remote)
         };
-        for (ev_hash, ev_size) in to_remove {
-            let p = self.path_for(&ev_hash);
-            let _ = tokio::fs::remove_file(&p).await;
-            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .evicted_bytes
-                .fetch_add(ev_size, Ordering::Relaxed);
-        }
+        self.remove_evicted(to_remove).await;
 
         if let Some(remote) = self.remote_url.clone() {
             let this = self.clone();
@@ -304,10 +364,27 @@ impl BlobStore {
                 {
                     this.stats.uploads.fetch_add(1, Ordering::Relaxed);
                     this.stats.uploaded_bytes.fetch_add(size, Ordering::Relaxed);
+                    let to_remove = {
+                        let mut lru = this.lru.lock();
+                        lru.mark_confirmed_in_r2(hash);
+                        lru.evict_over(this.max_bytes, None, true)
+                    };
+                    this.remove_evicted(to_remove).await;
                 }
             });
         }
         Ok(hash)
+    }
+
+    async fn remove_evicted(&self, evicted: Vec<(BlobHash, u64)>) {
+        for (ev_hash, ev_size) in evicted {
+            let p = self.path_for(&ev_hash);
+            let _ = tokio::fs::remove_file(&p).await;
+            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .evicted_bytes
+                .fetch_add(ev_size, Ordering::Relaxed);
+        }
     }
 
     async fn write_local_blob(&self, path: &Path, bytes: &[u8]) -> Result<()> {
