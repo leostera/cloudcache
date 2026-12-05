@@ -14,7 +14,7 @@ use crate::blob_store::{BlobStore, CacheStatsSnapshot, HttpAuth};
 use crate::config::Config;
 use crate::manifest::Manifest;
 use crate::mount::MountedTree;
-use crate::push::fetch_remote_manifest;
+use crate::push::{fetch_remote_manifest, remote_manifest_exists};
 use crate::vfs::FsStatsSnapshot;
 
 pub fn socket_path() -> Result<PathBuf> {
@@ -95,7 +95,38 @@ pub enum DaemonResp {
 
 struct ActiveMount {
     label: String,
+    /// The remote tree name when mounted with `manifest_name`; its lease is refreshed.
+    remote_name: Option<String>,
     tree: MountedTree,
+}
+
+/// How often the daemon looks up each mounted remote tree so retention keeps it (RFD0003).
+/// Far inside the default 30-day retention window; `CLOUDCACHE_LEASE_SECS` overrides it.
+fn lease_interval() -> Duration {
+    std::env::var("CLOUDCACHE_LEASE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map_or(Duration::from_secs(6 * 60 * 60), Duration::from_secs)
+}
+
+/// Refreshes every mounted remote tree once; warns when one no longer exists remotely.
+async fn refresh_leases(state: &Arc<Mutex<DaemonState>>) {
+    let (remote, auth, names) = {
+        let guard = state.lock().await;
+        let names: Vec<String> = guard.mounts.values().filter_map(|m| m.remote_name.clone()).collect();
+        (guard.remote.clone(), guard.auth.clone(), names)
+    };
+    let Some(remote) = remote else { return };
+    for name in names {
+        match remote_manifest_exists(&remote, &auth, &name).await {
+            Ok(true) => eprintln!("cloudcache daemon: refreshed lease on {name}"),
+            Ok(false) => eprintln!(
+                "cloudcache daemon: tree {name} no longer exists remotely; reads of files not yet cached may fail"
+            ),
+            Err(e) => eprintln!("cloudcache daemon: could not refresh lease on {name}: {e:#}"),
+        }
+    }
 }
 
 struct DaemonState {
@@ -170,6 +201,16 @@ pub async fn run_daemon() -> Result<()> {
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
+    let lease_state = state.clone();
+    let period = lease_interval();
+    let leases = tokio::spawn(async move {
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        loop {
+            ticks.tick().await;
+            refresh_leases(&lease_state).await;
+        }
+    });
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -199,6 +240,7 @@ pub async fn run_daemon() -> Result<()> {
         }
     }
 
+    leases.abort();
     {
         let mut guard = state.lock().await;
         guard.unmount_all();
@@ -362,7 +404,14 @@ async fn handle_mount(
         .join(format!("daemon-{}-{mount_id}", std::process::id()));
 
     let tree = MountedTree::mount(manifest, blobs, mp.clone(), dirty_dir, true).await?;
-    guard.mounts.insert(mp.clone(), ActiveMount { label: label.clone(), tree });
+    guard.mounts.insert(
+        mp.clone(),
+        ActiveMount {
+            label: label.clone(),
+            remote_name: manifest_name.clone(),
+            tree,
+        },
+    );
     Ok(format!("mounted {label} at {}", mp.display()))
 }
 

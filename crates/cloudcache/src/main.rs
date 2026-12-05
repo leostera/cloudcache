@@ -52,7 +52,7 @@ enum ConfigCmd {
 
 #[derive(Subcommand)]
 enum ShimCmd {
-    /// Install transparent PATH shims for pnpm, bun, and cargo into ~/.cloudcache/shims.
+    /// Install transparent PATH shims for pnpm, bun, npm, uv, and cargo into ~/.cloudcache/shims.
     Install {
         /// Directory where shims will be written (default: ~/.cloudcache/shims).
         #[arg(long)]
@@ -104,22 +104,22 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         fix: bool,
     },
-    /// Lockfile-keyed install sync: mounts prebuilt node_modules on hit, or installs + pushes on miss.
+    /// Lockfile-keyed install sync: mounts a prebuilt tree (node_modules, .venv) on hit, or installs + pushes on miss.
     Sync {
-        /// Package manager tool ("pnpm", "bun", or "npm").
+        /// Tool recipe: "pnpm", "bun", "npm", or "uv".
         #[arg(long)]
         tool: String,
         /// Project directory (default: current working directory).
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Do not push newly installed node_modules back to remote on miss.
+        /// Do not push the newly installed tree to the remote on a miss.
         #[arg(long, default_value_t = false)]
         no_push: bool,
         /// Arguments passed through to the underlying package manager on miss.
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Manage transparent PATH shims for pnpm, bun, and cargo.
+    /// Manage transparent PATH shims for pnpm, bun, npm, uv, and cargo.
     Shim {
         #[command(subcommand)]
         cmd: ShimCmd,
@@ -376,7 +376,7 @@ async fn main() -> Result<()> {
             } else {
                 args
             };
-            shim::sync_node_modules(&tool, &project_dir, &real_args, no_push).await?;
+            shim::sync_tree(&tool, &project_dir, &real_args, no_push).await?;
         }
         Cmd::Shim { cmd } => match cmd {
             ShimCmd::Install { dir } => {

@@ -6,5 +6,6 @@ pub mod manifest;
 pub mod mock_remote;
 pub mod mount;
 pub mod push;
+pub mod recipes;
 pub mod shim;
 pub mod vfs;

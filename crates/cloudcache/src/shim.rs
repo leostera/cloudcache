@@ -10,38 +10,12 @@ use crate::config::Config;
 use crate::daemon::{DaemonReq, DaemonResp, ensure_daemon_running, send_request};
 use crate::manifest::ingest_dir;
 use crate::push::{push_manifest, remote_manifest_exists};
+use crate::recipes::{self, CacheKey, RECIPES, Recipe};
 
 /// Default directory for transparent PATH shims (`~/.cloudcache/shims`).
 pub fn default_shim_dir() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME not set")?;
     Ok(PathBuf::from(home).join(".cloudcache").join("shims"))
-}
-
-/// Find the lockfile for `tool` in `project_dir` and compute a deterministic manifest key:
-/// `<tool>-<os>-<arch>-<blake3(lockfile)[0..16]>`.
-pub fn lockfile_manifest_name(tool: &str, project_dir: &Path) -> Result<Option<(PathBuf, String)>> {
-    let candidates: &[&str] = match tool {
-        "pnpm" => &["pnpm-lock.yaml"],
-        "bun" => &["bun.lock", "bun.lockb"],
-        "npm" => &["package-lock.json"],
-        "cargo" => &["Cargo.lock"],
-        _ => &[],
-    };
-    for name in candidates {
-        let p = project_dir.join(name);
-        if p.is_file() {
-            let bytes = fs::read(&p).with_context(|| format!("read {}", p.display()))?;
-            let hex = blake3::hash(&bytes).to_hex();
-            let short = &hex[..16];
-            let key = format!(
-                "{tool}-{}-{}-{short}",
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            );
-            return Ok(Some((p, key)));
-        }
-    }
-    Ok(None)
 }
 
 /// Resolve the real underlying `tool` binary on `PATH`, skipping our own shim directory so
@@ -66,28 +40,23 @@ pub fn find_real_binary(tool: &str, shim_dir: &Path) -> Result<PathBuf> {
     bail!("could not find real `{tool}` binary in PATH")
 }
 
-/// Lockfile-keyed install sync:
-/// - If `<key>` already exists on the remote CloudCache, lazily mounts it at `<dir>/node_modules`
-///   via the background daemon (skipping `pnpm install` / `bun install` completely!).
-/// - Otherwise runs the real package manager install, then ingests + pushes `node_modules` under `<key>`.
-pub async fn sync_node_modules(
-    tool: &str,
-    project_dir: &Path,
-    extra_args: &[String],
-    no_push: bool,
-) -> Result<()> {
+/// Recipe-driven install sync (RFD0002):
+/// - If the tree for this project's key exists on the remote, lazily mounts it at the recipe's
+///   output directory via the background daemon and runs the recipe's fixup, skipping the install.
+/// - Otherwise prepares, runs the real install, then ingests and pushes the output directory.
+pub async fn sync_tree(tool: &str, project_dir: &Path, extra_args: &[String], no_push: bool) -> Result<()> {
+    let recipe = recipes::recipe_for(tool)?;
     let cfg = Config::load()?;
     let shim_dir = default_shim_dir()?;
     let real_bin = find_real_binary(tool, &shim_dir)?;
+    let find = |name: &str| find_real_binary(name, &shim_dir).ok();
 
-    let Some((lockfile, manifest_name)) = lockfile_manifest_name(tool, project_dir)? else {
-        // No lockfile yet: pass straight through to the real tool.
-        run_real(&real_bin, project_dir, extra_args)?;
-        return Ok(());
+    let key = match recipes::run_probe(recipe.probe, project_dir, &find) {
+        Some(probe) => recipes::cache_key(recipe, project_dir, probe)?,
+        None => None,
     };
-
-    let Some(remote_url) = cfg.remote.clone() else {
-        // Unconfigured machine: pass straight through transparently.
+    let (Some(key), Some(remote_url)) = (key, cfg.remote.clone()) else {
+        // No lockfile, no runtime to probe, or an unconfigured machine: pass straight through.
         run_real(&real_bin, project_dir, extra_args)?;
         return Ok(());
     };
@@ -96,70 +65,67 @@ pub async fn sync_node_modules(
         bearer_token: cfg.resolved_token(),
         access_jwt: cfg.resolved_access_jwt(),
     };
-    let node_modules = project_dir.join("node_modules");
+    let output = project_dir.join(recipe.output_dir);
+    let uv = find("uv");
 
-    if remote_manifest_exists(&remote_url, &auth, &manifest_name)
-        .await
-        .unwrap_or(false)
-    {
-        eprintln!(
-            "cloudcache: HIT {manifest_name} (from {}) -> lazy mounting {}",
-            lockfile.file_name().unwrap_or_default().to_string_lossy(),
-            node_modules.display()
-        );
-        // If a non-mounted local node_modules exists, only remove it if it's empty or already mounted.
-        let sock = ensure_daemon_running().await?;
-        let resp = send_request(
-            &sock,
-            &DaemonReq::Mount {
-                manifest_path: None,
-                manifest_name: Some(manifest_name.clone()),
-                mountpoint: node_modules.clone(),
-            },
-        )
-        .await?;
-        match resp {
-            DaemonResp::Ok { message } => {
-                eprintln!("cloudcache: {message}");
-                return Ok(());
-            }
-            DaemonResp::Err { error } => {
-                eprintln!("cloudcache: mount failed ({error}), falling back to `{tool}`");
-            }
-            _ => {}
+    if remote_manifest_exists(&remote_url, &auth, &key.name).await.unwrap_or(false) {
+        match mount_hit(recipe, project_dir, &key, &output, uv.as_deref()).await {
+            Ok(()) => return Ok(()),
+            Err(e) => eprintln!("cloudcache: hit {} unusable ({e:#}), falling back to `{tool}`", key.name),
         }
     }
 
-    // Cache miss: run real install.
-    eprintln!("cloudcache: MISS {manifest_name} -> running real `{tool}`");
+    eprintln!("cloudcache: MISS {} -> running real `{tool}`", key.name);
+    let publishable = recipes::prepare(recipe, project_dir, &key, uv.as_deref())?;
     run_real(&real_bin, project_dir, extra_args)?;
 
-    if !no_push && node_modules.is_dir() {
-        let cache_dir = cfg
-            .cache_dir
-            .clone()
-            .unwrap_or(Config::default_cache_dir()?);
-        let stage_store = cache_dir.join("stage-blobs");
-        let manifest_path = cache_dir
-            .join("manifests")
-            .join(format!("{manifest_name}.ccfs"));
-        eprintln!(
-            "cloudcache: packing + pushing {} as {manifest_name}...",
-            node_modules.display()
-        );
-        ingest_dir(&node_modules, &stage_store, &manifest_path, true, true)?;
-        push_manifest(
-            &manifest_path,
-            &stage_store,
-            &remote_url,
-            &auth,
-            Some(&manifest_name),
-            64,
-        )
-        .await?;
-        let _ = fs::remove_dir_all(&stage_store);
+    if no_push || !output.is_dir() {
+        return Ok(());
     }
+    if !publishable {
+        eprintln!(
+            "cloudcache: not sharing {}: it was not created relocatable (remove it to let cloudcache recreate it)",
+            output.display()
+        );
+        return Ok(());
+    }
+    let cache_dir = cfg.cache_dir.clone().unwrap_or(Config::default_cache_dir()?);
+    let stage_store = cache_dir.join("stage-blobs");
+    let manifest_path = cache_dir.join("manifests").join(format!("{}.ccfs", key.name));
+    eprintln!("cloudcache: packing + pushing {} as {}...", output.display(), key.name);
+    ingest_dir(&output, &stage_store, &manifest_path, true, true)?;
+    push_manifest(&manifest_path, &stage_store, &remote_url, &auth, Some(&key.name), 64).await?;
+    let _ = fs::remove_dir_all(&stage_store);
+    Ok(())
+}
 
+/// Mounts a hit through the daemon and runs the recipe's fixup; unmounts again if it fails.
+async fn mount_hit(recipe: &Recipe, project_dir: &Path, key: &CacheKey, output: &Path, uv: Option<&Path>) -> Result<()> {
+    eprintln!(
+        "cloudcache: HIT {} (from {}) -> lazy mounting {}",
+        key.name,
+        key.key_file.file_name().unwrap_or_default().to_string_lossy(),
+        output.display()
+    );
+    let sock = ensure_daemon_running().await?;
+    let resp = send_request(
+        &sock,
+        &DaemonReq::Mount {
+            manifest_path: None,
+            manifest_name: Some(key.name.clone()),
+            mountpoint: output.to_path_buf(),
+        },
+    )
+    .await?;
+    match resp {
+        DaemonResp::Ok { message } => eprintln!("cloudcache: {message}"),
+        DaemonResp::Err { error } => bail!("mount failed: {error}"),
+        other => bail!("unexpected daemon response: {other:?}"),
+    }
+    if let Err(e) = recipes::after_mount(recipe, project_dir, key, uv) {
+        let _ = send_request(&sock, &DaemonReq::Unmount { mountpoint: output.to_path_buf() }).await;
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -175,7 +141,7 @@ fn run_real(real_bin: &Path, cwd: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Install transparent POSIX shims for `pnpm`, `bun`, and `cargo` into `shim_dir`.
+/// Install a transparent POSIX shim for every recipe, plus the `cargo` shim, into `shim_dir`.
 pub fn install_shims(shim_dir: &Path) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(shim_dir)?;
     let cc_bin = std::env::current_exe()
@@ -184,43 +150,9 @@ pub fn install_shims(shim_dir: &Path) -> Result<Vec<PathBuf>> {
         .to_string();
 
     let mut installed = Vec::new();
-    for tool in ["pnpm", "bun"] {
-        let p = shim_dir.join(tool);
-        let script = format!(
-            r#"#!/bin/sh
-# Transparent CloudCache shim for {tool}.
-# Intercepts plain `{tool} install` / `{tool} i` when a lockfile is present and
-# CLOUDCACHE_DISABLE is unset; execs the real `{tool}` directly for everything else.
-set -e
-SHIM_DIR="$(cd "$(dirname "$0")" && pwd)"
-CLEAN_PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -Fxv "$SHIM_DIR" | paste -sd ':' -)"
-REAL_BIN="$(PATH="$CLEAN_PATH" command -v {tool})"
-
-if [ -z "${{CLOUDCACHE_DISABLE:-}}" ] && [ "$#" -ge 1 ]; then
-  case "$1" in
-    install|i)
-      # Only intercept bare/frozen installs (not adding specific packages).
-      INTERCEPT=1
-      shift_idx=0
-      for arg in "$@"; do
-        shift_idx=$((shift_idx + 1))
-        if [ "$shift_idx" -eq 1 ]; then continue; fi
-        case "$arg" in
-          --frozen-lockfile|--prefer-offline|--ignore-scripts) ;;
-          *) INTERCEPT=0 ;;
-        esac
-      done
-      if [ "$INTERCEPT" -eq 1 ]; then
-        PATH="$CLEAN_PATH" CLOUDCACHE_SHIM_DIR="$SHIM_DIR" exec "{cc_bin}" sync --tool {tool} -- "$@"
-      fi
-      ;;
-  esac
-fi
-
-exec "$REAL_BIN" "$@"
-"#
-        );
-        fs::write(&p, script)?;
+    for recipe in RECIPES {
+        let p = shim_dir.join(recipe.tool);
+        fs::write(&p, recipes::shim_script(recipe, &cc_bin))?;
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
         installed.push(p);
     }

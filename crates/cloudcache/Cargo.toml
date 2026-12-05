@@ -31,3 +31,6 @@ zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
