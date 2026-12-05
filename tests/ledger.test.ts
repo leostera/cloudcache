@@ -119,8 +119,9 @@ describe("usage ledger", () => {
     expect(publish.status).toBe(409);
     const { missing } = (await publish.json()) as { missing: string[] };
     expect(missing).toEqual([...tree.blobs].filter((h) => h !== first));
-    // The manifest object reached R2, but the ledger never committed it.
+    // The ledger never committed the tree, and the rejected object does not linger in R2.
     expect(await status(`${w.apiUrl}/m/pnpm-partial`, { method: "HEAD" })).toBe(404);
+    expect(await (await w.mf.getR2Bucket("BUCKET")).head("m/pnpm-partial")).toBeNull();
 
     expect(await status(`${w.apiUrl}/m/pnpm-garbage`, { method: "PUT", body: "not a manifest" })).toBe(400);
   });

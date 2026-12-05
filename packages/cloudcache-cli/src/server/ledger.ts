@@ -71,7 +71,9 @@ export type LedgerStats = {
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_RETENTION_DAYS = 30;
-const SWEEP_BATCH = 1000;
+/** R2's batch delete accepts at most 1,000 keys. */
+const R2_DELETE_BATCH = 1000;
+const SWEEP_BATCH = R2_DELETE_BATCH;
 const BUDGET_EXPIRY_BATCH = 200;
 const REINDEX_BLOB_PAGE = 1000;
 const REINDEX_MANIFEST_PAGE = 50;
@@ -215,12 +217,13 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     const now = this.now();
     const unknown: string[] = [];
     const missing: string[] = [];
+    const complete = this.isComplete();
     this.ctx.storage.transactionSync(() => {
       for (const hash of hashes) {
         const row = this.blobRow(ns, hash);
         if (row?.state === "live") {
           this.ctx.storage.sql.exec("UPDATE blobs SET seen_at = ? WHERE ns = ? AND hash = ?", now, ns, hash);
-        } else if (row === undefined && !this.isComplete()) {
+        } else if (row === undefined && !complete) {
           unknown.push(hash);
         } else {
           missing.push(hash);
@@ -508,7 +511,10 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     const startedAt = this.now();
     const expired = this.expireRoots(startedAt);
     // Root objects are deleted after their ledger rows: a lookup in between is already a miss.
-    if (expired.length > 0) await this.env.BUCKET.delete(expired.map((r) => rootKey(r.kind, r.name)));
+    const expiredKeys = expired.map((r) => rootKey(r.kind, r.name));
+    for (let i = 0; i < expiredKeys.length; i += R2_DELETE_BATCH) {
+      await this.env.BUCKET.delete(expiredKeys.slice(i, i + R2_DELETE_BATCH));
+    }
     const freedByRoots = expired.reduce((sum, r) => sum + r.bytes, 0);
     const swept = await this.sweepBlobs(startedAt);
     const run: CollectionRun = {

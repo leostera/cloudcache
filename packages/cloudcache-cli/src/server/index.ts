@@ -299,11 +299,17 @@ async function serveRoot(c: AppContext, kind: RootKind, name: string): Promise<R
   return serveObject(c, rootKey(kind, name), "no-store");
 }
 
-/** Stores a root's object, then commits it in the ledger, which checks every reference. */
+/**
+ * Stores a root's object, then commits it in the ledger, which checks every reference. A rejected
+ * object is deleted again, since collection only knows objects the ledger committed. If that
+ * races with a successful publish of the same name, the root is live without its object, which a
+ * lookup reports as a miss.
+ */
 async function publishRoot(c: AppContext, kind: RootKind, name: string, body: Uint8Array, refs: BlobRef[]): Promise<Response> {
   await c.env.BUCKET.put(rootKey(kind, name), body);
   const result = await ledger(c.env).publish(kind, name, body.byteLength, refs);
   if (!result.ok) {
+    await c.env.BUCKET.delete(rootKey(kind, name));
     return c.json({ error: "references missing blobs", missing: result.missing.slice(0, 100), count: result.missing.length }, 409);
   }
   return c.text("ok");
