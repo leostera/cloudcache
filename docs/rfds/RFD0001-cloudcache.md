@@ -147,7 +147,7 @@ Authentication fails closed:
 
 ### Formal invariants and verification (`specs/`, `tests/`)
 
-Every critical safety property is specified in Spock (`specs/`), checked exhaustively by model checking, proved inductively on both **Z3** and **cvc5** (179 SMT obligations across 5 `fixed` models), and verified at runtime against real Miniflare R2 and real OS mounts via `vitest-spock`:
+Every critical safety property is specified in Spock (`specs/`), checked exhaustively by model checking, proved inductively on both **Z3** and **cvc5** (179 SMT obligations across 5 `fixed` models), verified at runtime against real Miniflare R2 and real OS mounts via `vitest-spock`, and stress-tested across all thread/future interleavings via **Loom** (`RUSTFLAGS="--cfg loom" cargo gc test -p cloudcache-core --lib`) over the I/O-free `crates/cloudcache-core` crate with Loom-instrumented `tokio::sync` primitives:
 
 | Spec | Core invariants | Runtime conformance |
 | --- | --- | --- |

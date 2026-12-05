@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -59,6 +60,7 @@ pub struct CloudCacheFuse {
     tree: RwLock<FuseTree>,
     blobs: Arc<BlobStore>,
     dirty_dir: PathBuf,
+    cow_seq: AtomicU64,
     rt: Handle,
     uid: u32,
     gid: u32,
@@ -125,6 +127,7 @@ impl CloudCacheFuse {
             }),
             blobs,
             dirty_dir,
+            cow_seq: AtomicU64::new(1),
             rt,
             uid,
             gid,
@@ -177,25 +180,45 @@ impl CloudCacheFuse {
             }
         };
         let (blob_hash, encoding, blob_offset, size) = backing;
-        let dst = self.dirty_dir.join(format!("{ino}"));
+        let seq = self.cow_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.dirty_dir.join(format!("{ino}.cow.{seq}"));
         if size == 0 {
-            fs::write(&dst, []).map_err(|_| libc::EIO)?;
+            fs::write(&tmp, []).map_err(|_| libc::EIO)?;
         } else {
             let src = self
                 .rt
                 .block_on(self.blobs.ensure_local(blob_hash, encoding))
                 .map_err(|_| libc::EIO)?;
             let bytes = read_exact_slice(&src, blob_offset, size as usize).map_err(|_| libc::EIO)?;
-            fs::write(&dst, &bytes).map_err(|_| libc::EIO)?;
+            fs::write(&tmp, &bytes).map_err(|_| libc::EIO)?;
         }
+        let dst = self.dirty_dir.join(format!("{ino}"));
         let mut tree = self.tree.write();
-        if let Some(node) = tree.nodes.get_mut(&ino) {
-            node.kind = FuseNodeKind::File(FuseBacking::Dirty {
-                path: dst.clone(),
-                size,
-            });
+        let node = tree.nodes.get_mut(&ino).ok_or(libc::ENOENT)?;
+        match &node.kind {
+            FuseNodeKind::File(FuseBacking::Dirty { path, .. }) => {
+                let winner = path.clone();
+                drop(tree);
+                let _ = fs::remove_file(&tmp);
+                Ok(winner)
+            }
+            FuseNodeKind::File(FuseBacking::Blob { .. }) => {
+                if fs::rename(&tmp, &dst).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(libc::EIO);
+                }
+                node.kind = FuseNodeKind::File(FuseBacking::Dirty {
+                    path: dst.clone(),
+                    size,
+                });
+                Ok(dst)
+            }
+            _ => {
+                drop(tree);
+                let _ = fs::remove_file(&tmp);
+                Err(libc::EISDIR)
+            }
         }
-        Ok(dst)
     }
 }
 

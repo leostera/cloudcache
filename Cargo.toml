@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/cloudcache-core"]
+
 [package]
 name = "cloudcache"
 version = "0.1.0"
@@ -8,6 +11,7 @@ anyhow = "1"
 async-trait = "0.1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
+cloudcache-core = { path = "crates/cloudcache-core" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

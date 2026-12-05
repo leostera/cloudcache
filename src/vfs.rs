@@ -98,6 +98,7 @@ pub struct CloudCacheFs {
     tree: Arc<RwLock<TreeState>>,
     blobs: Arc<BlobStore>,
     dirty_dir: PathBuf,
+    cow_seq: Arc<AtomicU64>,
     uid: u32,
     gid: u32,
     pub stats: Arc<FsStats>,
@@ -180,6 +181,7 @@ impl CloudCacheFs {
             })),
             blobs,
             dirty_dir,
+            cow_seq: Arc::new(AtomicU64::new(1)),
             uid,
             gid,
             stats: Arc::new(stats),
@@ -305,9 +307,12 @@ impl CloudCacheFs {
         };
 
         let (blob_hash, encoding, blob_offset, size) = existing;
-        let dst = self.dirty_path(id);
+        // Stage copy-on-write materialization into a unique temp file so concurrent writes
+        // racing on the same clean inode can never overwrite a winner's dirty file.
+        let seq = self.cow_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.dirty_dir.join(format!("{id}.cow.{seq}"));
         if size == 0 {
-            tokio::fs::write(&dst, &[])
+            tokio::fs::write(&tmp, &[])
                 .await
                 .map_err(|_| nfsstat3::NFS3ERR_IO)?;
         } else {
@@ -317,7 +322,7 @@ impl CloudCacheFs {
                 .await
                 .map_err(|_| nfsstat3::NFS3ERR_IO)?;
             if blob_offset == 0 && tokio::fs::metadata(&src).await.map(|m| m.len()).unwrap_or(0) == size {
-                tokio::fs::copy(&src, &dst)
+                tokio::fs::copy(&src, &tmp)
                     .await
                     .map_err(|_| nfsstat3::NFS3ERR_IO)?;
             } else {
@@ -327,20 +332,44 @@ impl CloudCacheFs {
                 .await
                 .map_err(|_| nfsstat3::NFS3ERR_IO)?
                 .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-                tokio::fs::write(&dst, &bytes)
+                tokio::fs::write(&tmp, &bytes)
                     .await
                     .map_err(|_| nfsstat3::NFS3ERR_IO)?;
             }
         }
 
-        let mut tree = self.tree.write();
-        if let Some(inode) = tree.inodes.get_mut(&id) {
-            inode.kind = InodeKind::File(FileBacking::Dirty {
-                path: dst.clone(),
-                size,
-            });
+        let dst = self.dirty_path(id);
+        let outcome = {
+            let mut tree = self.tree.write();
+            let inode = tree.inodes.get_mut(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+            match &inode.kind {
+                InodeKind::File(FileBacking::Dirty { path, .. }) => Ok((path.clone(), true)),
+                InodeKind::File(FileBacking::Blob { .. }) => {
+                    if fs::rename(&tmp, &dst).is_err() {
+                        Err(nfsstat3::NFS3ERR_IO)
+                    } else {
+                        inode.kind = InodeKind::File(FileBacking::Dirty {
+                            path: dst.clone(),
+                            size,
+                        });
+                        Ok((dst, false))
+                    }
+                }
+                _ => Err(nfsstat3::NFS3ERR_ISDIR),
+            }
+        };
+        match outcome {
+            Ok((winner, discard_tmp)) => {
+                if discard_tmp {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                }
+                Ok(winner)
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                Err(err)
+            }
         }
-        Ok(dst)
     }
 }
 

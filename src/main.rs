@@ -1,14 +1,3 @@
-mod blob_store;
-mod config;
-mod daemon;
-mod fuse_vfs;
-mod manifest;
-mod mock_remote;
-mod mount;
-mod push;
-mod shim;
-mod vfs;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,11 +7,14 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::blob_store::{BlobStore, HttpAuth};
-use crate::config::Config;
-use crate::daemon::{DaemonReq, DaemonResp, ensure_daemon_running, run_daemon, send_request, socket_path};
-use crate::manifest::{Manifest, ingest_dir};
-use crate::mount::MountedTree;
+use cloudcache::blob_store::{BlobStore, HttpAuth};
+use cloudcache::config::Config;
+use cloudcache::daemon::{
+    DaemonReq, DaemonResp, ensure_daemon_running, run_daemon, send_request, socket_path,
+};
+use cloudcache::manifest::{Manifest, ingest_dir};
+use cloudcache::mount::MountedTree;
+use cloudcache::{mock_remote, push, shim};
 
 #[derive(Parser)]
 #[command(name = "cloudcache", about = "Content-addressed lazy build cache over NFSv3/FUSE + Cloudflare R2")]

@@ -1,4 +1,3 @@
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -6,8 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use parking_lot::Mutex;
-use tokio::sync::Mutex as AsyncMutex;
+use cloudcache_core::lru::LruState;
+use cloudcache_core::singleflight::Singleflight;
+use cloudcache_core::sync::Mutex;
 use walkdir::WalkDir;
 
 use crate::manifest::{BlobEncoding, BlobHash, blob_path};
@@ -48,114 +48,13 @@ pub struct CacheStatsSnapshot {
     pub uploaded_bytes: u64,
 }
 
-struct LruState {
-    entries: HashMap<BlobHash, (u64, u64)>, // hash -> (size, gen)
-    queue: VecDeque<(BlobHash, u64)>,       // (hash, gen)
-    pinned: HashMap<BlobHash, u32>,         // active-read pin refcounts
-    confirmed_in_r2: HashSet<BlobHash>,     // blobs durable in R2 (eligible for eviction)
-    next_gen: u64,
-    total_bytes: u64,
-}
-
-impl LruState {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            queue: VecDeque::new(),
-            pinned: HashMap::new(),
-            confirmed_in_r2: HashSet::new(),
-            next_gen: 1,
-            total_bytes: 0,
-        }
-    }
-
-    fn touch(&mut self, hash: &BlobHash) -> bool {
-        if let Some((_size, gen_slot)) = self.entries.get_mut(hash) {
-            let g = self.next_gen;
-            self.next_gen += 1;
-            *gen_slot = g;
-            self.queue.push_back((*hash, g));
-            true
-        } else {
-            false
-        }
-    }
-
-    fn insert(&mut self, hash: BlobHash, size: u64, durable_in_r2: bool) {
-        let g = self.next_gen;
-        self.next_gen += 1;
-        if let Some((old_size, _)) = self.entries.insert(hash, (size, g)) {
-            self.total_bytes = self.total_bytes.saturating_sub(old_size);
-        }
-        self.total_bytes += size;
-        if durable_in_r2 {
-            self.confirmed_in_r2.insert(hash);
-        }
-        self.queue.push_back((hash, g));
-    }
-
-    fn mark_confirmed_in_r2(&mut self, hash: BlobHash) {
-        self.confirmed_in_r2.insert(hash);
-    }
-
-    fn pin(&mut self, hash: BlobHash) {
-        *self.pinned.entry(hash).or_insert(0) += 1;
-    }
-
-    fn unpin(&mut self, hash: BlobHash) {
-        if let Some(count) = self.pinned.get_mut(&hash) {
-            if *count <= 1 {
-                self.pinned.remove(&hash);
-            } else {
-                *count -= 1;
-            }
-        }
-    }
-
-    fn evict_over(
-        &mut self,
-        max_bytes: u64,
-        protect: Option<BlobHash>,
-        require_r2: bool,
-    ) -> Vec<(BlobHash, u64)> {
-        let mut evicted = Vec::new();
-        let mut deferred = Vec::new();
-        while self.total_bytes > max_bytes {
-            let Some((hash, g)) = self.queue.pop_front() else {
-                break;
-            };
-            let Some(&(size, cur_gen)) = self.entries.get(&hash) else {
-                continue;
-            };
-            if cur_gen != g {
-                continue;
-            }
-            // Never evict a protected blob, a pinned active-read blob, or an unconfirmed local write.
-            if Some(hash) == protect
-                || self.pinned.contains_key(&hash)
-                || (require_r2 && !self.confirmed_in_r2.contains(&hash))
-            {
-                deferred.push((hash, g));
-                continue;
-            }
-            self.entries.remove(&hash);
-            self.total_bytes = self.total_bytes.saturating_sub(size);
-            evicted.push((hash, size));
-        }
-        for item in deferred {
-            self.queue.push_front(item);
-        }
-        evicted
-    }
-}
-
 pub struct BlobStore {
     cache_dir: PathBuf,
     max_bytes: u64,
     remote_url: Option<String>,
     http: reqwest::Client,
     lru: Mutex<LruState>,
-    inflight: Mutex<HashMap<BlobHash, Arc<AsyncMutex<()>>>>,
+    inflight: Singleflight<BlobHash>,
     pub stats: CacheStats,
 }
 
@@ -196,17 +95,17 @@ impl BlobStore {
             remote_url: remote_url.map(|u| u.trim_end_matches('/').to_owned()),
             http,
             lru: Mutex::new(lru),
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Singleflight::new(),
             stats: CacheStats::default(),
         })
     }
 
     pub fn local_bytes(&self) -> u64 {
-        self.lru.lock().total_bytes
+        self.lru.lock().total_bytes()
     }
 
     pub fn local_blob_count(&self) -> usize {
-        self.lru.lock().entries.len()
+        self.lru.lock().len()
     }
 
     pub fn path_for(&self, hash: &BlobHash) -> PathBuf {
@@ -221,13 +120,7 @@ impl BlobStore {
         }
 
         // Singleflight per blob/pack hash so concurrent NFS reads don't stampede remote.
-        let lock = {
-            let mut map = self.inflight.lock();
-            map.entry(hash)
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
-        };
-        let _guard = lock.lock().await;
+        let _guard = self.inflight.lock(hash).await;
 
         if self.lru.lock().touch(&hash) && local_path.exists() {
             self.stats.local_hits.fetch_add(1, Ordering::Relaxed);
@@ -295,15 +188,6 @@ impl BlobStore {
             lru.evict_over(self.max_bytes, Some(hash), self.remote_url.is_some())
         };
         self.remove_evicted(to_remove).await;
-
-        {
-            let mut map = self.inflight.lock();
-            if let Some(arc) = map.get(&hash)
-                && Arc::strong_count(arc) == 2
-            {
-                map.remove(&hash);
-            }
-        }
 
         Ok(local_path)
     }

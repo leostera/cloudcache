@@ -5,6 +5,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+pub use cloudcache_core::BlobHash;
 use walkdir::WalkDir;
 
 const MAGIC: &[u8; 8] = b"CCFS0003";
@@ -18,40 +19,6 @@ const COMPRESS_MIN_BYTES: usize = 256;
 const PACK_FILE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum assembled uncompressed size of a single package pack blob.
 const PACK_TARGET_BYTES: usize = 4 * 1024 * 1024;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BlobHash(pub [u8; 32]);
-
-impl BlobHash {
-    pub const EMPTY: Self = Self([0u8; 32]);
-
-    pub fn to_hex(self) -> String {
-        let mut s = String::with_capacity(64);
-        for b in self.0 {
-            use std::fmt::Write as _;
-            let _ = write!(&mut s, "{b:02x}");
-        }
-        s
-    }
-
-    pub fn from_hex(s: &str) -> Result<Self> {
-        if s.len() != 64 {
-            bail!("invalid blob hash length: {}", s.len());
-        }
-        let mut out = [0u8; 32];
-        for i in 0..32 {
-            out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
-                .with_context(|| format!("invalid hex in hash {s}"))?;
-        }
-        Ok(Self(out))
-    }
-}
-
-impl std::fmt::Debug for BlobHash {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "BlobHash({})", &self.to_hex()[..12])
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]

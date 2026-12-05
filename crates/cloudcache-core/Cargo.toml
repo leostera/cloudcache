@@ -1,0 +1,17 @@
+[package]
+name = "cloudcache-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(not(loom))'.dependencies]
+parking_lot = "0.12"
+
+[target.'cfg(loom)'.dependencies]
+loom = { version = "0.7", features = ["futures"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
