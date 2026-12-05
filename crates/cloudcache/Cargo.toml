@@ -15,7 +15,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
 clap.workspace = true
-cloudcache-core = { version = "0.1.0", path = "../cloudcache-core" }
+cloudcache-core = { version = "0.2.0", path = "../cloudcache-core" }
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
