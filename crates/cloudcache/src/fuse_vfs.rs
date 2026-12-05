@@ -341,7 +341,7 @@ impl Filesystem for CloudCacheFuse {
                     Err(_) => reply.error(libc::EIO),
                 }
             }
-            FuseBacking::Dirty { path, .. } => match read_file_range(&path, off, size as usize) {
+            FuseBacking::Dirty { path, .. } => match read_file_range(&path, off, size) {
                 Ok(data) => reply.data(&data),
                 Err(_) => reply.error(libc::EIO),
             },
