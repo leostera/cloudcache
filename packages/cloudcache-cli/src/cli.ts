@@ -137,10 +137,11 @@ cloudcache config set \\
       devDependencies: TOOLING,
     }, null, 2)}\n`,
 
-    "index.ts": `// This Worker is your CloudCache instance: it serves the landing page on / and the
-// content-addressed R2 blob & manifest API on /api/*. All of it comes from the \`cloudcache-cli\`
-// package, so upgrading is just a version bump and \`cf deploy\`.
-export { default } from "cloudcache-cli/server";
+    "index.ts": `// This Worker is your CloudCache instance: the dashboard on /, the content-addressed R2 blob &
+// tree API on /api/*, the Bazel remote cache on /bazel/*, and the usage ledger Durable Object
+// that runs retention. All of it comes from the \`cloudcache-cli\` package, so upgrading is just a
+// version bump and \`cf deploy\`.
+export { default, CloudCacheLedger } from "cloudcache-cli/server";
 `,
 
     "cloudflare.config.ts": `import { defineConfig } from "cf/config";
@@ -157,6 +158,10 @@ ${domainLine}
     // - "token":  Bearer token via \`cf workers secrets update\` (CLOUDCACHE_TOKEN)
     // - "access": Cloudflare Access identity header (for team/internal deployments)
     auth: ${JSON.stringify(auth)},
+    // Trees and Bazel actions unused for this many days are collected (default 30).
+    // retentionDays: 30,
+    // Optional storage budget: least recently used trees are collected first when exceeded.
+    // maxStorageGb: 500,
   }),
 });
 `,
@@ -200,6 +205,19 @@ The first \`cf deploy\` creates the Worker \`${name}\` and R2 bucket \`${name}-b
 \`/api/*\` fails closed (\`503\`) until auth is configured.
 
 ${authSteps}
+
+## Dashboard
+
+Open ${remoteBase}/ to see storage by tool and tree, hit rates, and collection runs.${auth === "token" ? " Your browser asks for a password: use the token (any username)." : ""}
+
+## Bazel remote cache
+
+\`\`\`sh
+# .bazelrc
+build --remote_cache=${remoteBase}/bazel
+${auth === "token" ? "build --remote_header=Authorization=Bearer <token>" : "build --remote_header=CF-Access-Client-Id=<id> --remote_header=CF-Access-Client-Secret=<secret>"}
+build --remote_download_minimal
+\`\`\`
 
 ## Upgrade
 

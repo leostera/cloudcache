@@ -11,11 +11,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { build } from "esbuild";
-import { Log, LogLevel, Miniflare } from "miniflare";
+import type { Miniflare } from "miniflare";
 import { describe, expect, test } from "vitest";
 import { createTrace } from "vitest-spock";
 import { findSpockBinary } from "vitest-spock/node";
+import { startWorker } from "./worker.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const CLOUDCACHE_BIN = resolve(ROOT, "target/release/cloudcache");
@@ -26,47 +26,7 @@ async function startWorkerMiniflare(
   workDir: string,
   opts: { token?: string; authMode?: string } = { token: TEST_TOKEN },
 ): Promise<{ mf: Miniflare; origin: string; apiUrl: string }> {
-  const outFile = join(workDir, `worker-${Math.random().toString(36).slice(2)}.mjs`);
-  await build({
-    entryPoints: [resolve(ROOT, "packages/cloudcache-cli/src/server/index.ts")],
-    outfile: outFile,
-    bundle: true,
-    format: "esm",
-    platform: "browser",
-    target: "es2024",
-    external: ["cloudflare:*", "node:*"],
-  });
-  const contents = await readFile(outFile, "utf8");
-  const env: Record<string, unknown> = {
-    BUCKET: { type: "r2" },
-  };
-  if (opts.token !== undefined) {
-    env.CLOUDCACHE_TOKEN = { type: "text", value: opts.token };
-  }
-  if (opts.authMode !== undefined) {
-    env.AUTH_MODE = { type: "text", value: opts.authMode };
-  }
-  const mf = new Miniflare({
-    host: "127.0.0.1",
-    port: 0,
-    telemetry: { enabled: false },
-    log: new Log(LogLevel.WARN),
-    workers: [
-      {
-        config: {
-          name: "cloudcache-worker",
-          manifest: {
-            mainModule: "index.mjs",
-            modules: { "index.mjs": { type: "esm", contents } },
-          },
-          compatibilityDate: "2026-10-13",
-          env: env as never,
-        },
-      },
-    ],
-  });
-  const origin = (await mf.ready).toString().replace(/\/$/, "");
-  return { mf, origin, apiUrl: `${origin}/api` };
+  return startWorker(workDir, opts);
 }
 
 async function runCloudCache(
@@ -614,7 +574,8 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
     });
     try {
       // Landing page "/" and "/api/health" still respond 200 without leaking data.
-      expect((await fetch(`${uncfg.origin}/`)).status).toBe(200);
+      // The dashboard on / shows usage, so it fails closed like /api/* (RFD0003).
+      expect((await fetch(`${uncfg.origin}/`)).status).toBe(503);
       expect((await fetch(`${uncfg.apiUrl}/health`)).status).toBe(200);
       // Data route fails closed with 503.
       const res503 = await fetch(`${uncfg.apiUrl}/b/${hash}`, { method: "PUT", body });

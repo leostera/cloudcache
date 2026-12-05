@@ -1,12 +1,18 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "rootDir": "src",
     "outDir": "dist",
-    "types": ["node"],
+    "types": [
+      "node"
+    ],
     "strict": true,
     "declaration": true,
     "declarationMap": false,
@@ -19,7 +25,16 @@
     "noPropertyAccessFromIndexSignature": true,
     "forceConsistentCasingInFileNames": true,
     "verbatimModuleSyntax": true,
-    "noEmitOnError": true
+    "noEmitOnError": true,
+    "jsx": "react-jsx"
   },
-  "include": ["src/index.ts", "src/server/index.ts", "src/cloudflare.ts", "src/cli.ts", "src/bin.ts"]
+  "include": [
+    "src/index.ts",
+    "src/server/**/*.ts",
+    "src/ui/**/*.ts",
+    "src/ui/**/*.tsx",
+    "src/cloudflare.ts",
+    "src/cli.ts",
+    "src/bin.ts"
+  ]
 }

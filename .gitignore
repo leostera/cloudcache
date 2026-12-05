@@ -8,3 +8,4 @@
 /.cloudflare
 /packages/*/.cloudflare
 /sites/*/.cloudflare
+src/ui/assets.generated.ts

@@ -43,6 +43,10 @@ export type CloudCacheOptions<E extends Entrypoint = Entrypoint> = Readonly<{
    * - `"access"`: sets `AUTH_MODE = "access"` for deployments protected by Cloudflare Access.
    */
   auth?: CloudCacheAuth;
+  /** Days a tree or Bazel action may go unused before collection expires it. Defaults to 30. */
+  retentionDays?: number;
+  /** Optional storage budget: least recently used roots expire first while the bucket exceeds it. */
+  maxStorageGb?: number;
   /** Workers compatibility date. Defaults to the date this release is tested with. */
   compatibilityDate?: string;
   observability?: WorkerConfig["observability"];
@@ -51,6 +55,8 @@ export type CloudCacheOptions<E extends Entrypoint = Entrypoint> = Readonly<{
 type R2BucketBinding = { type: "r2"; name: string };
 type SecretBinding = { type: "secret" };
 type TextBinding = { type: "text"; value: string };
+type DurableObjectBinding = { type: "durable-object"; worker: string; exportName: "CloudCacheLedger" };
+type SqliteDurableObjectExport = { type: "durable-object"; storage: "sqlite" };
 
 export type InstanceWorker<E extends Entrypoint = Entrypoint> = {
   name: string;
@@ -60,10 +66,14 @@ export type InstanceWorker<E extends Entrypoint = Entrypoint> = {
   previewUrls: false;
   domains?: string[];
   observability: NonNullable<WorkerConfig["observability"]>;
+  exports: { CloudCacheLedger: SqliteDurableObjectExport };
   env: {
     BUCKET: R2BucketBinding;
+    LEDGER: DurableObjectBinding;
     CLOUDCACHE_TOKEN?: SecretBinding;
     AUTH_MODE?: TextBinding;
+    RETENTION_DAYS?: TextBinding;
+    MAX_STORAGE_GB?: TextBinding;
   };
 };
 
@@ -94,9 +104,24 @@ export function cloudcache<E extends Entrypoint>(options: CloudCacheOptions<E>):
     throw new RangeError(`cloudcache: auth must be "token" or "access", got ${JSON.stringify(auth)}`);
   }
 
+  if (options.retentionDays !== undefined && !(Number.isFinite(options.retentionDays) && options.retentionDays >= 0)) {
+    throw new RangeError(`cloudcache: retentionDays must be a non-negative number, got ${String(options.retentionDays)}`);
+  }
+  if (options.maxStorageGb !== undefined && !(Number.isFinite(options.maxStorageGb) && options.maxStorageGb > 0)) {
+    throw new RangeError(`cloudcache: maxStorageGb must be a positive number, got ${String(options.maxStorageGb)}`);
+  }
+
   const env: InstanceWorker<E>["env"] = {
     BUCKET: { type: "r2", name: bucket },
+    // The usage ledger (RFD0003): retention, collection, and the dashboard's statistics.
+    LEDGER: { type: "durable-object", worker: name, exportName: "CloudCacheLedger" },
   };
+  if (options.retentionDays !== undefined) {
+    env.RETENTION_DAYS = { type: "text", value: String(options.retentionDays) };
+  }
+  if (options.maxStorageGb !== undefined) {
+    env.MAX_STORAGE_GB = { type: "text", value: String(options.maxStorageGb) };
+  }
   if (auth === "token") {
     env.CLOUDCACHE_TOKEN = { type: "secret" };
   } else {
@@ -111,6 +136,7 @@ export function cloudcache<E extends Entrypoint>(options: CloudCacheOptions<E>):
     previewUrls: false,
     ...(options.domain === undefined ? {} : { domains: [options.domain] }),
     observability: options.observability ?? { enabled: true },
+    exports: { CloudCacheLedger: { type: "durable-object", storage: "sqlite" } },
     env,
   };
 }

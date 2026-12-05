@@ -1,54 +1,45 @@
+// The CloudCache Worker: the dashboard on `/`, the content-addressed blob and tree API on
+// `/api/*` (RFD0001, RFD0003), and Bazel's HTTP remote cache on `/bazel/*` (RFD0004).
+
 import { blake3 } from "@noble/hashes/blake3.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
+import { Hono, type Context } from "hono";
+import { renderDashboardPage, uiAsset } from "../ui/page.js";
+import { type BlobRef, type CloudCacheLedger, type LedgerEnv, type RootKind, blobKey, rootKey } from "./ledger.js";
+import { ManifestDecodeError, manifestBlobRefs, toHex } from "./manifest.js";
+import { ProtoDecodeError, actionResultRefs, treeFileRefs, type Digest } from "./reapi.js";
+import type { DurableObjectStubLike, R2BucketLike, R2UploadedPartLike } from "./types.js";
 
-export interface R2UploadedPartLike {
-  partNumber: number;
-  etag: string;
-}
+export { CloudCacheLedger } from "./ledger.js";
+export type * from "./types.js";
 
-export interface R2MultipartUploadLike {
-  readonly uploadId: string;
-  uploadPart(
-    partNumber: number,
-    value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string | Blob,
-  ): Promise<R2UploadedPartLike>;
-  complete(uploadedParts: R2UploadedPartLike[]): Promise<unknown>;
-}
+/** The ledger's RPC surface as seen from the Worker: every method returns a promise. */
+export type LedgerRpc = {
+  [K in "has" | "beginUpload" | "finishUpload" | "publish" | "use" | "collect" | "ensureIndexed" | "stats" | "advanceClock"]:
+    CloudCacheLedger[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never;
+};
 
-export interface R2ObjectLike {
-  readonly size: number;
-}
-
-export interface R2ObjectBodyLike extends R2ObjectLike {
-  readonly body: ReadableStream<Uint8Array>;
-}
-
-export interface R2BucketLike {
-  head(key: string): Promise<R2ObjectLike | null>;
-  get(key: string): Promise<R2ObjectBodyLike | null>;
-  put(
-    key: string,
-    value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string | Blob | null,
-  ): Promise<unknown>;
-  createMultipartUpload(key: string): Promise<R2MultipartUploadLike>;
-  resumeMultipartUpload(key: string, uploadId: string): R2MultipartUploadLike;
-}
-
-export interface CloudCacheEnv {
+export interface CloudCacheEnv extends LedgerEnv {
   BUCKET: R2BucketLike;
+  LEDGER: DurableObjectStubLike<LedgerRpc>;
   /** Shared Bearer token set via `cf workers secrets update`. */
   CLOUDCACHE_TOKEN?: string;
   /**
-   * Optional explicit auth mode when CLOUDCACHE_TOKEN is not set:
-   * - "access": behind Cloudflare Access (requires cf-access-jwt-assertion header)
+   * Explicit auth mode when CLOUDCACHE_TOKEN is not set:
+   * - "access": behind Cloudflare Access (requires a Cloudflare Access identity header)
    * - "none": local dev / Miniflare testing only
-   * If neither CLOUDCACHE_TOKEN nor AUTH_MODE is set, all /api/* routes fail closed (503).
+   * If neither is set, every route except /api/health fails closed (503).
    */
   AUTH_MODE?: string;
+  /** Display name for the dashboard; defaults to the request's hostname. */
+  INSTANCE_NAME?: string;
 }
+
+type AppContext = Context<{ Bindings: CloudCacheEnv }>;
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 const NAME_SAFE = /^[a-zA-Z0-9._-]{1,128}$/;
+
+// ---- auth ---------------------------------------------------------------------------------
 
 async function constantTimeEqual(a: string, b: string): Promise<boolean> {
   const enc = new TextEncoder();
@@ -59,217 +50,265 @@ async function constantTimeEqual(a: string, b: string): Promise<boolean> {
   const ba = new Uint8Array(da);
   const bb = new Uint8Array(db);
   let diff = 0;
-  for (let i = 0; i < ba.length; i++) {
-    diff |= (ba[i] ?? 0) ^ (bb[i] ?? 0);
-  }
+  for (let i = 0; i < ba.length; i++) diff |= (ba[i] ?? 0) ^ (bb[i] ?? 0);
   return diff === 0;
 }
 
-async function authorize(request: Request, env: CloudCacheEnv): Promise<Response | null> {
-  if (env.CLOUDCACHE_TOKEN && env.CLOUDCACHE_TOKEN.length > 0) {
-    const header = request.headers.get("authorization") ?? "";
-    if (!header.startsWith("Bearer ")) {
-      return new Response("unauthorized", {
-        status: 401,
-        headers: { "www-authenticate": 'Bearer realm="cloudcache"' },
-      });
+/** The token a request presents: `Bearer <token>`, or `Basic` with the token as the password. */
+function presentedToken(header: string): string | null {
+  if (header.startsWith("Bearer ")) return header.slice("Bearer ".length);
+  if (header.startsWith("Basic ")) {
+    try {
+      const decoded = atob(header.slice("Basic ".length));
+      const colon = decoded.indexOf(":");
+      return colon === -1 ? null : decoded.slice(colon + 1);
+    } catch {
+      return null;
     }
-    const presented = header.slice("Bearer ".length);
-    if (!(await constantTimeEqual(presented, env.CLOUDCACHE_TOKEN))) {
-      return new Response("unauthorized", {
-        status: 401,
-        headers: { "www-authenticate": 'Bearer realm="cloudcache"' },
-      });
-    }
-    return null;
   }
-
-  if (env.AUTH_MODE === "access") {
-    const hasAccessJwt = Boolean(
-      request.headers.get("cf-access-jwt-assertion") ||
-        request.headers.get("cf-access-authenticated-user-email"),
-    );
-    if (!hasAccessJwt) {
-      return new Response("unauthorized: missing Cloudflare Access identity", { status: 401 });
-    }
-    return null;
-  }
-
-  if (env.AUTH_MODE === "none") {
-    return null;
-  }
-
-  // Fail closed if deployed without configuring auth.
-  return new Response(
-    "misconfigured: set CLOUDCACHE_TOKEN secret or AUTH_MODE=access",
-    { status: 503 },
-  );
+  return null;
 }
 
-const worker = {
-  async fetch(request: Request, env: CloudCacheEnv): Promise<Response> {
-    const url = new URL(request.url);
-    const fullPath = url.pathname;
-    const method = request.method;
+type Challenge = "bearer" | "basic";
 
-    // Website / root landing route (non-API).
-    if (fullPath === "/" && method === "GET") {
-      return new Response(
-        "cloudcache — content-addressed lazy build cache on Cloudflare R2\nAPI: /api/health\n",
-        { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } },
-      );
+/** Fail-closed authorization shared by every route except /api/health (specs/api-auth.spock). */
+async function authorize(request: Request, env: CloudCacheEnv, challenge: Challenge): Promise<Response | null> {
+  if (env.CLOUDCACHE_TOKEN && env.CLOUDCACHE_TOKEN.length > 0) {
+    const presented = presentedToken(request.headers.get("authorization") ?? "");
+    if (presented !== null && (await constantTimeEqual(presented, env.CLOUDCACHE_TOKEN))) return null;
+    return new Response("unauthorized", {
+      status: 401,
+      headers: { "www-authenticate": challenge === "basic" ? 'Basic realm="cloudcache"' : 'Bearer realm="cloudcache"' },
+    });
+  }
+  if (env.AUTH_MODE === "access") {
+    const identity =
+      request.headers.get("cf-access-jwt-assertion") || request.headers.get("cf-access-authenticated-user-email");
+    return identity ? null : new Response("unauthorized: missing Cloudflare Access identity", { status: 401 });
+  }
+  if (env.AUTH_MODE === "none") return null;
+  return new Response("misconfigured: set CLOUDCACHE_TOKEN secret or AUTH_MODE=access", { status: 503 });
+}
+
+function ledger(env: CloudCacheEnv): LedgerRpc {
+  return env.LEDGER.get(env.LEDGER.idFromName("ledger"));
+}
+
+// ---- app ----------------------------------------------------------------------------------
+
+const app = new Hono<{ Bindings: CloudCacheEnv }>();
+
+app.get("/api/health", (c) => c.text("ok\n"));
+
+app.use("/api/*", async (c, next) => (await authorize(c.req.raw, c.env, "bearer")) ?? next());
+app.use("/bazel/*", async (c, next) => (await authorize(c.req.raw, c.env, "basic")) ?? next());
+app.use("/", async (c, next) => (await authorize(c.req.raw, c.env, "basic")) ?? next());
+
+// Dashboard (RFD0003).
+app.get("/", async (c) => {
+  const stats = await ledger(c.env).stats();
+  const instance = c.env.INSTANCE_NAME ?? new URL(c.req.url).hostname;
+  return c.html(renderDashboardPage(stats, instance));
+});
+
+app.get("/_ui/:file", (c) => {
+  const asset = uiAsset(c.req.param("file"));
+  if (!asset) return c.notFound();
+  return c.body(asset.body, 200, {
+    "content-type": asset.contentType,
+    "cache-control": "public, max-age=31536000, immutable",
+  });
+});
+
+app.get("/api/stats", async (c) => c.json(await ledger(c.env).stats()));
+
+// Admin actions need a custom header, so a browser cannot send them cross-site without a CORS
+// preflight even though it attaches Basic credentials automatically.
+app.use("/api/admin/*", async (c, next) =>
+  c.req.header("x-cloudcache-request") === "1" ? next() : c.text("missing x-cloudcache-request header", 400),
+);
+
+app.post("/api/admin/collect", async (c) => {
+  const l = ledger(c.env);
+  await l.ensureIndexed();
+  return c.json(await l.collect());
+});
+
+app.post("/api/admin/clock", async (c) => {
+  if (c.env.CLOUDCACHE_TEST_CLOCK !== "1") return c.notFound();
+  const { advanceMs } = await c.req.json<{ advanceMs: number }>();
+  return c.json({ now: await ledger(c.env).advanceClock(advanceMs) });
+});
+
+// Batch existence check: POST /api/has  body: ["<hash>", ...] -> { "missing": [...] }
+app.post("/api/has", async (c) => {
+  const hashes: unknown = await c.req.json();
+  if (!Array.isArray(hashes) || hashes.length > 200) {
+    return c.text("expected JSON array of <= 200 hashes", 400);
+  }
+  const valid = hashes.filter((h): h is string => typeof h === "string" && HEX_64.test(h));
+  return c.json({ missing: await ledger(c.env).has("b", valid) });
+});
+
+// Content-addressed blobs & package packs: GET/HEAD/PUT /api/b/<blake3-hex>
+app.get("/api/b/:hash", async (c) => {
+  const hash = c.req.param("hash");
+  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  return serveObject(c, blobKey({ ns: "b", hash }), "public, max-age=31536000, immutable");
+});
+
+app.put("/api/b/:hash", async (c) => {
+  const hash = c.req.param("hash");
+  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  // content-integrity.spock: verify blake3(body) == hash before committing to R2.
+  const body = new Uint8Array(await c.req.arrayBuffer());
+  const actual = toHex(blake3(body));
+  if (actual !== hash) return c.text(`hash mismatch: expected ${hash}, got ${actual}`, 400);
+  const l = ledger(c.env);
+  await l.beginUpload("b", hash);
+  await c.env.BUCKET.put(blobKey({ ns: "b", hash }), body);
+  await l.finishUpload("b", hash, body.byteLength);
+  return c.text("ok");
+});
+
+// Multipart upload for large standalone blobs (> 32 MiB, e.g. workerd).
+app.post("/api/mp/:hash/start", async (c) => {
+  const hash = c.req.param("hash");
+  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  await ledger(c.env).beginUpload("b", hash);
+  const upload = await c.env.BUCKET.createMultipartUpload(blobKey({ ns: "b", hash }));
+  return c.json({ uploadId: upload.uploadId });
+});
+
+app.put("/api/mp/:hash/:uploadId/:part", async (c) => {
+  const hash = c.req.param("hash");
+  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  const partNumber = Number(c.req.param("part"));
+  if (!Number.isInteger(partNumber) || partNumber < 1) return c.text("invalid partNumber", 400);
+  const upload = c.env.BUCKET.resumeMultipartUpload(blobKey({ ns: "b", hash }), decodeURIComponent(c.req.param("uploadId")));
+  const uploaded = await upload.uploadPart(partNumber, c.req.raw.body ?? new Uint8Array());
+  return c.json({ partNumber: uploaded.partNumber, etag: uploaded.etag });
+});
+
+app.post("/api/mp/:hash/:uploadId/complete", async (c) => {
+  const hash = c.req.param("hash");
+  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  const { parts } = await c.req.json<{ parts: R2UploadedPartLike[] }>();
+  const upload = c.env.BUCKET.resumeMultipartUpload(blobKey({ ns: "b", hash }), decodeURIComponent(c.req.param("uploadId")));
+  const object = await upload.complete(parts);
+  await ledger(c.env).finishUpload("b", hash, object.size);
+  return c.text("ok");
+});
+
+// Named tree manifests: GET/HEAD/PUT /api/m/<name>
+app.get("/api/m/:name", async (c) => {
+  const name = c.req.param("name");
+  if (!NAME_SAFE.test(name)) return c.text("invalid manifest name", 400);
+  return serveRoot(c, "tree", name);
+});
+
+app.put("/api/m/:name", async (c) => {
+  const name = c.req.param("name");
+  if (!NAME_SAFE.test(name)) return c.text("invalid manifest name", 400);
+  const body = new Uint8Array(await c.req.arrayBuffer());
+  let refs: BlobRef[];
+  try {
+    refs = manifestBlobRefs(body).map((hash) => ({ ns: "b" as const, hash }));
+  } catch (error) {
+    if (error instanceof ManifestDecodeError) return c.text(error.message, 400);
+    throw error;
+  }
+  return publishRoot(c, "tree", name, body, refs);
+});
+
+// ---- Bazel HTTP remote cache (RFD0004) ------------------------------------------------------
+
+app.get("/bazel/cas/:hash", async (c) => {
+  const hash = c.req.param("hash");
+  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  return serveObject(c, blobKey({ ns: "cas", hash }), "private, max-age=31536000, immutable");
+});
+
+app.put("/bazel/cas/:hash", async (c) => {
+  const hash = c.req.param("hash");
+  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  const l = ledger(c.env);
+  await l.beginUpload("cas", hash);
+  let stored: unknown;
+  try {
+    // R2 verifies the SHA-256 while streaming and stores nothing on mismatch.
+    stored = await c.env.BUCKET.put(blobKey({ ns: "cas", hash }), c.req.raw.body ?? new Uint8Array(), { sha256: hash });
+  } catch (error) {
+    return c.text(`rejected: ${String(error)}`, 400);
+  }
+  const size = (stored as { size?: number } | null)?.size ?? Number(c.req.header("content-length") ?? "0");
+  await l.finishUpload("cas", hash, size);
+  return c.body(null, 200);
+});
+
+app.get("/bazel/ac/:hash", async (c) => {
+  const hash = c.req.param("hash");
+  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  return serveRoot(c, "action", hash);
+});
+
+app.put("/bazel/ac/:hash", async (c) => {
+  const hash = c.req.param("hash");
+  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  const body = new Uint8Array(await c.req.arrayBuffer());
+  let digests: Digest[];
+  try {
+    const { blobs, trees } = actionResultRefs(body);
+    digests = [...blobs, ...trees];
+    for (const tree of trees) {
+      const object = await c.env.BUCKET.get(blobKey({ ns: "cas", hash: tree.hash }));
+      if (!object) return c.text(`missing output tree ${tree.hash}`, 409);
+      digests.push(...treeFileRefs(new Uint8Array(await object.arrayBuffer())));
     }
+  } catch (error) {
+    if (error instanceof ProtoDecodeError) return c.text(`invalid ActionResult: ${error.message}`, 400);
+    throw error;
+  }
+  // Bazel never uploads empty blobs; they are implicitly present.
+  const refs = [...new Set(digests.filter((d) => d.sizeBytes > 0).map((d) => d.hash))].map((h) => ({ ns: "cas" as const, hash: h }));
+  return publishRoot(c, "action", hash, body, refs);
+});
 
-    if (!fullPath.startsWith("/api/")) {
-      return new Response("not found", { status: 404 });
-    }
+// ---- shared handlers ----------------------------------------------------------------------
 
-    const path = fullPath.slice("/api".length);
+async function serveObject(c: AppContext, key: string, cacheControl: string): Promise<Response> {
+  if (c.req.raw.method === "HEAD") {
+    const head = await c.env.BUCKET.head(key);
+    if (!head) return c.body(null, 404);
+    return c.body(null, 200, { "content-length": String(head.size) });
+  }
+  const object = await c.env.BUCKET.get(key);
+  if (!object) return c.text("not found", 404);
+  return c.body(object.body, 200, {
+    "content-type": "application/octet-stream",
+    "content-length": String(object.size),
+    "cache-control": cacheControl,
+  });
+}
 
-    if (method === "GET" && path === "/health") {
-      return new Response("ok\n", { status: 200 });
-    }
+/** Serves a root only when the ledger says it is live; the lookup refreshes it. */
+async function serveRoot(c: AppContext, kind: RootKind, name: string): Promise<Response> {
+  if (!(await ledger(c.env).use(kind, name))) {
+    return c.req.raw.method === "HEAD" ? c.body(null, 404) : c.text("not found", 404);
+  }
+  return serveObject(c, rootKey(kind, name), "no-store");
+}
 
-    // Enforce authorization on every /api/* endpoint other than /api/health.
-    const authErr = await authorize(request, env);
-    if (authErr) return authErr;
+/** Stores a root's object, then commits it in the ledger, which checks every reference. */
+async function publishRoot(c: AppContext, kind: RootKind, name: string, body: Uint8Array, refs: BlobRef[]): Promise<Response> {
+  await c.env.BUCKET.put(rootKey(kind, name), body);
+  const result = await ledger(c.env).publish(kind, name, body.byteLength, refs);
+  if (!result.ok) {
+    return c.json({ error: "references missing blobs", missing: result.missing.slice(0, 100), count: result.missing.length }, 409);
+  }
+  return c.text("ok");
+}
 
-    // Batch existence check: POST /api/has  body: ["<hash>", ...] -> { "missing": [...] }
-    if (method === "POST" && path === "/has") {
-      const hashes = (await request.json()) as unknown;
-      if (!Array.isArray(hashes) || hashes.length > 200) {
-        return new Response("expected JSON array of <= 200 hashes", { status: 400 });
-      }
-      const missing: string[] = [];
-      for (let i = 0; i < hashes.length; i += 6) {
-        const chunk = hashes.slice(i, i + 6);
-        const results = await Promise.all(
-          chunk.map(async (h) => {
-            if (typeof h !== "string" || !HEX_64.test(h)) return null;
-            const head = await env.BUCKET.head(`b/${h}`);
-            return head ? null : h;
-          }),
-        );
-        for (const m of results) {
-          if (m) missing.push(m);
-        }
-      }
-      return Response.json({ missing });
-    }
+app.notFound((c) => c.text("not found", 404));
 
-    // Content-addressed blobs & package packs: GET/HEAD/PUT /api/b/<blake3-hex>
-    if (path.startsWith("/b/")) {
-      const hash = path.slice(3);
-      if (!HEX_64.test(hash)) {
-        return new Response("invalid hash", { status: 400 });
-      }
-      const key = `b/${hash}`;
-      if (method === "GET") {
-        const obj = await env.BUCKET.get(key);
-        if (!obj) return new Response("not found", { status: 404 });
-        const headers = new Headers();
-        headers.set("content-type", "application/octet-stream");
-        headers.set("content-length", String(obj.size));
-        headers.set("cache-control", "public, max-age=31536000, immutable");
-        return new Response(obj.body, { status: 200, headers });
-      }
-      if (method === "HEAD") {
-        const head = await env.BUCKET.head(key);
-        if (!head) return new Response(null, { status: 404 });
-        return new Response(null, {
-          status: 200,
-          headers: { "content-length": String(head.size) },
-        });
-      }
-      if (method === "PUT") {
-        // Enforce content-integrity.spock: verify blake3(body) == hash before committing to R2.
-        const body = new Uint8Array(await request.arrayBuffer());
-        const actual = bytesToHex(blake3(body));
-        if (actual !== hash) {
-          return new Response(`hash mismatch: expected ${hash}, got ${actual}`, { status: 400 });
-        }
-        await env.BUCKET.put(key, body);
-        return new Response("ok", { status: 200 });
-      }
-      return new Response("method not allowed", { status: 405 });
-    }
-
-    // Multipart upload for large standalone blobs (> 32 MiB, e.g. workerd).
-    if (path.startsWith("/mp/")) {
-      const parts = path.slice(4).split("/");
-      const hash = parts[0];
-      if (!hash || !HEX_64.test(hash)) {
-        return new Response("invalid hash", { status: 400 });
-      }
-      const key = `b/${hash}`;
-      if (method === "POST" && parts.length === 2 && parts[1] === "start") {
-        const upload = await env.BUCKET.createMultipartUpload(key);
-        return Response.json({ uploadId: upload.uploadId });
-      }
-      if (method === "PUT" && parts.length === 3) {
-        const rawUploadId = parts[1];
-        const rawPartNumber = parts[2];
-        if (!rawUploadId || !rawPartNumber) {
-          return new Response("bad multipart route", { status: 400 });
-        }
-        const uploadId = decodeURIComponent(rawUploadId);
-        const partNumber = Number(rawPartNumber);
-        if (!Number.isInteger(partNumber) || partNumber < 1) {
-          return new Response("invalid partNumber", { status: 400 });
-        }
-        const upload = env.BUCKET.resumeMultipartUpload(key, uploadId);
-        const uploaded = await upload.uploadPart(partNumber, request.body ?? new Uint8Array());
-        return Response.json({ partNumber: uploaded.partNumber, etag: uploaded.etag });
-      }
-      if (method === "POST" && parts.length === 3 && parts[2] === "complete") {
-        const rawUploadId = parts[1];
-        if (!rawUploadId) {
-          return new Response("bad multipart route", { status: 400 });
-        }
-        const uploadId = decodeURIComponent(rawUploadId);
-        const body = (await request.json()) as { parts: R2UploadedPartLike[] };
-        const upload = env.BUCKET.resumeMultipartUpload(key, uploadId);
-        await upload.complete(body.parts);
-        return new Response("ok", { status: 200 });
-      }
-      return new Response("bad multipart route", { status: 400 });
-    }
-
-    // Named tree manifests: GET/PUT /api/m/<name>
-    if (path.startsWith("/m/")) {
-      const name = path.slice(3);
-      if (!NAME_SAFE.test(name)) {
-        return new Response("invalid manifest name", { status: 400 });
-      }
-      const key = `m/${name}`;
-      if (method === "GET") {
-        const obj = await env.BUCKET.get(key);
-        if (!obj) return new Response("not found", { status: 404 });
-        return new Response(obj.body, {
-          status: 200,
-          headers: {
-            "content-type": "application/octet-stream",
-            "content-length": String(obj.size),
-          },
-        });
-      }
-      if (method === "HEAD") {
-        const head = await env.BUCKET.head(key);
-        if (!head) return new Response(null, { status: 404 });
-        return new Response(null, {
-          status: 200,
-          headers: { "content-length": String(head.size) },
-        });
-      }
-      if (method === "PUT") {
-        await env.BUCKET.put(key, request.body);
-        return new Response("ok", { status: 200 });
-      }
-      return new Response("method not allowed", { status: 405 });
-    }
-
-    return new Response("not found", { status: 404 });
-  },
-};
-
-export default worker;
+export default app;
