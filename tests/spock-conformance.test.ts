@@ -1,7 +1,7 @@
 // Runtime conformance tests using `vitest-spock`:
 // Runs the REAL Cloudflare Worker (`worker/src/index.ts` in Miniflare with real R2) and the
 // REAL Rust `cloudcache` binary over rootless NFSv3 mounts, recording genuinely observed state
-// transitions and checking each run step-for-step against its `.spock` specification in `specs/`.
+// transitions and checking each run step-for-step against all 5 `.spock` specifications in `specs/`.
 
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -19,10 +19,14 @@ import { findSpockBinary } from "vitest-spock/node";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const CLOUDCACHE_BIN = resolve(ROOT, "target/release/cloudcache");
+const TEST_TOKEN = "cc_test_secret_token_9f8e7d";
 const traceDescribe = findSpockBinary() === null ? describe.skip : describe;
 
-async function startWorkerMiniflare(workDir: string): Promise<{ mf: Miniflare; url: string }> {
-  const outFile = join(workDir, "worker.mjs");
+async function startWorkerMiniflare(
+  workDir: string,
+  opts: { token?: string; authMode?: string } = { token: TEST_TOKEN },
+): Promise<{ mf: Miniflare; origin: string; apiUrl: string }> {
+  const outFile = join(workDir, `worker-${Math.random().toString(36).slice(2)}.mjs`);
   await build({
     entryPoints: [resolve(ROOT, "worker/src/index.ts")],
     outfile: outFile,
@@ -33,6 +37,15 @@ async function startWorkerMiniflare(workDir: string): Promise<{ mf: Miniflare; u
     external: ["cloudflare:*", "node:*"],
   });
   const contents = await readFile(outFile, "utf8");
+  const env: Record<string, unknown> = {
+    BUCKET: { type: "r2" },
+  };
+  if (opts.token !== undefined) {
+    env.CLOUDCACHE_TOKEN = { type: "text", value: opts.token };
+  }
+  if (opts.authMode !== undefined) {
+    env.AUTH_MODE = { type: "text", value: opts.authMode };
+  }
   const mf = new Miniflare({
     host: "127.0.0.1",
     port: 0,
@@ -47,27 +60,39 @@ async function startWorkerMiniflare(workDir: string): Promise<{ mf: Miniflare; u
             modules: { "index.mjs": { type: "esm", contents } },
           },
           compatibilityDate: "2026-10-13",
-          env: {
-            BUCKET: { type: "r2" },
-          },
+          env: env as never,
         },
       },
     ],
   });
-  const url = (await mf.ready).toString().replace(/\/$/, "");
-  return { mf, url };
+  const origin = (await mf.ready).toString().replace(/\/$/, "");
+  return { mf, origin, apiUrl: `${origin}/api` };
 }
 
-async function runCloudCache(args: string[]): Promise<{ status: number; stdout: string; stderr: string }> {
+async function runCloudCache(
+  args: string[],
+  extraEnv: Record<string, string> = {},
+): Promise<{ status: number; stdout: string; stderr: string }> {
   return await new Promise((resolvePromise, reject) => {
-    const child = spawn(CLOUDCACHE_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(CLOUDCACHE_BIN, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, ...extraEnv },
+    });
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (d) => { stdout += d.toString(); });
-    child.stderr.on("data", (d) => { stderr += d.toString(); });
+    child.stdout.on("data", (d) => {
+      stdout += d.toString();
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d.toString();
+    });
     child.on("error", reject);
     child.on("close", (code) => resolvePromise({ status: code ?? -1, stdout, stderr }));
   });
+}
+
+function authHeaders(token = TEST_TOKEN): Record<string, string> {
+  return { authorization: `Bearer ${token}` };
 }
 
 function blobPath(dir: string, hex: string): string {
@@ -92,9 +117,8 @@ async function listBlobHashes(dir: string): Promise<string[]> {
 traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFSv3)", () => {
   test("real Miniflare R2 + NFSv3 lazy mount conforms to specs/publish-before-manifest.spock", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cc-spock-publish-"));
-    const { mf, url } = await startWorkerMiniflare(dir);
+    const { mf, apiUrl } = await startWorkerMiniflare(dir);
     try {
-      // Create 4 distinct packages so ingest produces 4 package packs {1, 2, 3, 4}.
       const srcDir = join(dir, "node_modules");
       for (let i = 1; i <= 4; i++) {
         await mkdir(join(srcDir, `pkg${i}`), { recursive: true });
@@ -106,7 +130,6 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       const ingest = await runCloudCache(["ingest", srcDir, "--store", storeDir, "--manifest", manifestPath]);
       expect(ingest.status, ingest.stderr).toBe(0);
 
-      // Map each package pack hash -> spec pack id 1..4 by matching its content.
       const packHashes = await listBlobHashes(storeDir);
       expect(packHashes).toHaveLength(4);
       const idToHash = new Map<number, string>();
@@ -129,29 +152,26 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
         read_failed: false,
       });
 
-      // Step 1..4: Upload packs 1..4 to real Miniflare Worker -> R2.
       const uploaded: number[] = [];
       for (let id = 1; id <= 4; id++) {
         const h = idToHash.get(id)!;
         const body = await readFile(blobPath(storeDir, h));
-        const put = await fetch(`${url}/b/${h}`, { method: "PUT", body });
+        const put = await fetch(`${apiUrl}/b/${h}`, { method: "PUT", headers: authHeaders(), body });
         expect(put.status).toBe(200);
-        const head = await fetch(`${url}/b/${h}`, { method: "HEAD" });
+        const head = await fetch(`${apiUrl}/b/${h}`, { method: "HEAD", headers: authHeaders() });
         expect(head.status).toBe(200);
         uploaded.push(id);
         trace.step("upload_pack", { r2: [...uploaded] });
       }
 
-      // Step 5: Publish manifest AFTER all 4 packs exist in R2.
-      const mPut = await fetch(`${url}/m/conformance-tree`, {
+      const mPut = await fetch(`${apiUrl}/m/conformance-tree`, {
         method: "PUT",
+        headers: authHeaders(),
         body: await readFile(manifestPath),
       });
       expect(mPut.status).toBe(200);
       trace.step("publish_manifest", { manifest_published: true });
 
-      // Step 6..8: Brand-new teammate mounts with 0 bytes local, checks 0 blobs fetched on mount,
-      // then lazily reads ONLY pkg1 and pkg2 (leaving pkg3 and pkg4 untouched!).
       const cacheDir = join(dir, "teammate-cache");
       const mountDir = join(dir, "mnt");
       const probeScript = join(dir, "probe.mjs");
@@ -179,24 +199,30 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
         `,
       );
 
-      const run = await runCloudCache([
-        "run",
-        "--manifest-name",
-        "conformance-tree",
-        "--cache",
-        cacheDir,
-        "--max-cache-mb",
-        "64",
-        "--remote",
-        url,
-        "--mount",
-        mountDir,
-        "--",
-        "node",
-        probeScript,
-        mountDir,
-        join(cacheDir, "blobs"),
-      ]);
+      // Configure per-machine config.toml via `cloudcache config set` and rely on it (no --remote flag!).
+      const cfgPath = join(dir, "config.toml");
+      const cfgEnv = { CLOUDCACHE_CONFIG: cfgPath };
+      const cfgSet = await runCloudCache(
+        ["config", "set", "--remote", apiUrl, "--token", TEST_TOKEN, "--cache-dir", cacheDir, "--max-cache-mb", "64"],
+        cfgEnv,
+      );
+      expect(cfgSet.status, cfgSet.stderr).toBe(0);
+
+      const run = await runCloudCache(
+        [
+          "run",
+          "--manifest-name",
+          "conformance-tree",
+          "--mount",
+          mountDir,
+          "--",
+          "node",
+          probeScript,
+          mountDir,
+          join(cacheDir, "blobs"),
+        ],
+        cfgEnv,
+      );
       expect(run.status, run.stderr).toBe(0);
 
       const obs = JSON.parse(run.stdout.trim()) as {
@@ -227,9 +253,8 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
 
   test("real Worker PUT verification + client GET verification conform to specs/content-integrity.spock", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cc-spock-integrity-"));
-    const { mf, url } = await startWorkerMiniflare(dir);
+    const { mf, apiUrl } = await startWorkerMiniflare(dir);
 
-    // Build a 1-file manifest for "authentic-payload".
     const srcDir = join(dir, "src");
     await mkdir(srcDir, { recursive: true });
     const payload = "authentic-payload-v1\n";
@@ -243,7 +268,6 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
     const validBytes = await readFile(blobPath(storeDir, hash));
     expect(bytesToHex(blake3(validBytes))).toBe(hash);
 
-    // Corrupting proxy that returns tampered bytes on GET /b/<hash> (simulating wire corruption).
     const corruptServer = createServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/octet-stream" });
       res.end("CORRUPTED-WIRE-BYTES!");
@@ -261,58 +285,64 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
         rejected_gets: 0,
       });
 
-      // 1. Attempt corrupt PUT -> real Worker MUST reject with 400 and leave R2 empty.
-      const badPut = await fetch(`${url}/b/${hash}`, {
+      const badPut = await fetch(`${apiUrl}/b/${hash}`, {
         method: "PUT",
+        headers: authHeaders(),
         body: new TextEncoder().encode("POISONED-CONTENT"),
       });
       expect(badPut.status).toBe(400);
-      expect((await fetch(`${url}/b/${hash}`, { method: "HEAD" })).status).toBe(404);
+      expect((await fetch(`${apiUrl}/b/${hash}`, { method: "HEAD", headers: authHeaders() })).status).toBe(404);
       trace.step("put_corrupt", { r2: 0, rejected_puts: 1 });
 
-      // 2. Valid PUT -> real Worker accepts with 200 and stores in R2.
-      const goodPut = await fetch(`${url}/b/${hash}`, { method: "PUT", body: validBytes });
+      const goodPut = await fetch(`${apiUrl}/b/${hash}`, {
+        method: "PUT",
+        headers: authHeaders(),
+        body: validBytes,
+      });
       expect(goodPut.status).toBe(200);
-      expect((await fetch(`${url}/b/${hash}`, { method: "HEAD" })).status).toBe(200);
+      expect((await fetch(`${apiUrl}/b/${hash}`, { method: "HEAD", headers: authHeaders() })).status).toBe(200);
       trace.step("put_valid", { r2: 1 });
 
-      // 3. Corrupt wire GET -> real cloudcache client MUST reject, fail the NFS read, and NOT
-      //    admit the corrupted blob into local cache.
       const cacheDir = join(dir, "cache");
       const mntDir = join(dir, "mnt");
-      const badRead = await runCloudCache([
-        "run",
-        "--manifest",
-        manifestPath,
-        "--cache",
-        cacheDir,
-        "--remote",
-        corruptUrl,
-        "--mount",
-        mntDir,
-        "--",
-        "cat",
-        join(mntDir, "hello.txt"),
-      ]);
+      const badRead = await runCloudCache(
+        [
+          "run",
+          "--manifest",
+          manifestPath,
+          "--cache",
+          cacheDir,
+          "--remote",
+          corruptUrl,
+          "--mount",
+          mntDir,
+          "--",
+          "cat",
+          join(mntDir, "hello.txt"),
+        ],
+        { CLOUDCACHE_TOKEN: TEST_TOKEN },
+      );
       expect(badRead.status).not.toBe(0);
       expect(await listBlobHashes(join(cacheDir, "blobs"))).toEqual([]);
       trace.step("get_corrupted_in_transit", { local_cache: 0, served_to_vfs: 0, rejected_gets: 1 });
 
-      // 4. Honest GET from real Miniflare R2 -> succeeds and caches valid blob locally.
-      const goodRead = await runCloudCache([
-        "run",
-        "--manifest",
-        manifestPath,
-        "--cache",
-        cacheDir,
-        "--remote",
-        url,
-        "--mount",
-        mntDir,
-        "--",
-        "cat",
-        join(mntDir, "hello.txt"),
-      ]);
+      const goodRead = await runCloudCache(
+        [
+          "run",
+          "--manifest",
+          manifestPath,
+          "--cache",
+          cacheDir,
+          "--remote",
+          apiUrl,
+          "--mount",
+          mntDir,
+          "--",
+          "cat",
+          join(mntDir, "hello.txt"),
+        ],
+        { CLOUDCACHE_TOKEN: TEST_TOKEN },
+      );
       expect(goodRead.status, goodRead.stderr).toBe(0);
       expect(goodRead.stdout).toBe(payload);
       expect(await listBlobHashes(join(cacheDir, "blobs"))).toEqual([hash]);
@@ -328,7 +358,7 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
 
   test("real shared-cache mounts conform to specs/copy-on-write-isolation.spock", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cc-spock-cow-"));
-    const { mf, url } = await startWorkerMiniflare(dir);
+    const { mf, apiUrl } = await startWorkerMiniflare(dir);
     try {
       const srcDir = join(dir, "src");
       await mkdir(srcDir, { recursive: true });
@@ -337,13 +367,13 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       const manifestPath = join(dir, "cow.ccfs");
       expect((await runCloudCache(["ingest", srcDir, "--store", storeDir, "--manifest", manifestPath])).status).toBe(0);
       const [hash] = await listBlobHashes(storeDir);
-      const put = await fetch(`${url}/b/${hash}`, {
+      const put = await fetch(`${apiUrl}/b/${hash}`, {
         method: "PUT",
+        headers: authHeaders(),
         body: await readFile(blobPath(storeDir, hash)),
       });
       expect(put.status).toBe(200);
 
-      // Seed shared local cache so shared_cache_val starts at 1 (matching init()).
       const sharedCache = join(dir, "shared-cache");
       const sharedBlobFile = blobPath(join(sharedCache, "blobs"), hash);
       await mkdir(join(sharedCache, "blobs", hash.slice(0, 2), hash.slice(2, 4)), { recursive: true });
@@ -359,8 +389,6 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
         w2_last_read: 0,
       });
 
-      // Run W1: read ("1"), write ("2" via COW), evict shared pack file from shared cache,
-      // then read again (still sees "2" from per-mount dirty file!).
       const mnt1 = join(dir, "mnt1");
       const w1Script = join(dir, "w1.mjs");
       await writeFile(
@@ -378,22 +406,25 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
         console.log(JSON.stringify({ r1, sharedAfterWrite, sharedExistsAfterEvict, r2 }));
         `,
       );
-      const run1 = await runCloudCache([
-        "run",
-        "--manifest",
-        manifestPath,
-        "--cache",
-        sharedCache,
-        "--remote",
-        url,
-        "--mount",
-        mnt1,
-        "--",
-        "node",
-        w1Script,
-        mnt1,
-        sharedBlobFile,
-      ]);
+      const run1 = await runCloudCache(
+        [
+          "run",
+          "--manifest",
+          manifestPath,
+          "--cache",
+          sharedCache,
+          "--remote",
+          apiUrl,
+          "--mount",
+          mnt1,
+          "--",
+          "node",
+          w1Script,
+          mnt1,
+          sharedBlobFile,
+        ],
+        { CLOUDCACHE_TOKEN: TEST_TOKEN },
+      );
       expect(run1.status, run1.stderr).toBe(0);
       const obs1 = JSON.parse(run1.stdout.trim()) as {
         r1: number;
@@ -404,26 +435,34 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       expect(obs1).toEqual({ r1: 1, sharedAfterWrite: 1, sharedExistsAfterEvict: false, r2: 2 });
 
       trace.step("w1_read", { w1_last_read: obs1.r1 });
-      trace.step("w1_write", { w1_dirty: true, w1_dirty_val: 2, w1_wrote: true, shared_cache_val: obs1.sharedAfterWrite, w1_last_read: 0 });
+      trace.step("w1_write", {
+        w1_dirty: true,
+        w1_dirty_val: 2,
+        w1_wrote: true,
+        shared_cache_val: obs1.sharedAfterWrite,
+        w1_last_read: 0,
+      });
       trace.step("evict_shared_pack", { shared_cache_val: obs1.sharedExistsAfterEvict ? 1 : 0 });
       trace.step("w1_read", { w1_last_read: obs1.r2 });
 
-      // Run W2 on the same shared cache: re-hydrates from R2 and sees original "1" (isolated from W1!).
       const mnt2 = join(dir, "mnt2");
-      const run2 = await runCloudCache([
-        "run",
-        "--manifest",
-        manifestPath,
-        "--cache",
-        sharedCache,
-        "--remote",
-        url,
-        "--mount",
-        mnt2,
-        "--",
-        "cat",
-        join(mnt2, "val.txt"),
-      ]);
+      const run2 = await runCloudCache(
+        [
+          "run",
+          "--manifest",
+          manifestPath,
+          "--cache",
+          sharedCache,
+          "--remote",
+          apiUrl,
+          "--mount",
+          mnt2,
+          "--",
+          "cat",
+          join(mnt2, "val.txt"),
+        ],
+        { CLOUDCACHE_TOKEN: TEST_TOKEN },
+      );
       expect(run2.status, run2.stderr).toBe(0);
       const w2Val = Number(run2.stdout.trim());
       expect(w2Val).toBe(1);
@@ -439,10 +478,8 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
 
   test("real bounded local LRU cache eviction conforms to specs/lru-eviction-safety.spock", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cc-spock-lru-"));
-    const { mf, url } = await startWorkerMiniflare(dir);
+    const { mf, apiUrl } = await startWorkerMiniflare(dir);
     try {
-      // Create 3 packages of 900 KB each so CAP = 2 MiB holds at most 2 packs (1.8 MiB <= 2 MiB)
-      // and fetching pack 3 (2.7 MiB > 2 MiB) triggers LRU eviction of pack 1!
       const srcDir = join(dir, "src");
       const packSize = 900_000;
       for (let i = 1; i <= 3; i++) {
@@ -461,7 +498,7 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
         const bytes = await readFile(blobPath(storeDir, h));
         const id = bytes[0] - 48;
         hashToId.set(h, id);
-        const put = await fetch(`${url}/b/${h}`, { method: "PUT", body: bytes });
+        const put = await fetch(`${apiUrl}/b/${h}`, { method: "PUT", headers: authHeaders(), body: bytes });
         expect(put.status).toBe(200);
       }
 
@@ -497,24 +534,27 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
         `,
       );
 
-      const run = await runCloudCache([
-        "run",
-        "--manifest",
-        manifestPath,
-        "--cache",
-        cacheDir,
-        "--max-cache-mb",
-        "2",
-        "--remote",
-        url,
-        "--mount",
-        mntDir,
-        "--",
-        "node",
-        lruScript,
-        mntDir,
-        join(cacheDir, "blobs"),
-      ]);
+      const run = await runCloudCache(
+        [
+          "run",
+          "--manifest",
+          manifestPath,
+          "--cache",
+          cacheDir,
+          "--max-cache-mb",
+          "2",
+          "--remote",
+          apiUrl,
+          "--mount",
+          mntDir,
+          "--",
+          "node",
+          lruScript,
+          mntDir,
+          join(cacheDir, "blobs"),
+        ],
+        { CLOUDCACHE_TOKEN: TEST_TOKEN },
+      );
       expect(run.status, run.stderr).toBe(0);
       const obs = JSON.parse(run.stdout.trim()) as {
         v1: number;
@@ -530,7 +570,6 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       expect(obs.v3).toBe(3);
       expect(toIds(obs.s1)).toEqual([1]);
       expect(toIds(obs.s2)).toEqual([1, 2]);
-      // Reading pack 3 pushed cache to 2.7 MiB > 2 MiB, evicting LRU pack 1 -> leaves [2, 3]!
       expect(toIds(obs.s3)).toEqual([2, 3]);
 
       const trace = createTrace({
@@ -547,13 +586,90 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       trace.step("begin_read", { local: [1, 2], local_count: 2, pinned: [2], reads_remaining: 2 });
       trace.step("finish_read", { pinned: [] });
       trace.step("begin_read", { local: [1, 2, 3], local_count: 3, pinned: [3], reads_remaining: 1 });
-      // Eviction removes unpinned LRU pack 1 while pack 3 stays pinned, bringing local back to CAP=2!
       trace.step("evict_one", { local: [2, 3], local_count: 2 });
       trace.step("finish_read", { pinned: [] });
 
       await expect(trace).toConformTo("specs/lru-eviction-safety.spock", { model: "fixed" });
     } finally {
       await mf.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("real Worker /api/* fail-closed + Bearer auth + Access mode conforms to specs/api-auth.spock", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-spock-auth-"));
+    const body = new TextEncoder().encode("secret-artifact-bytes");
+    const hash = bytesToHex(blake3(body));
+
+    // 1. Unconfigured Worker (no CLOUDCACHE_TOKEN, no AUTH_MODE) MUST fail closed (503).
+    const uncfg = await startWorkerMiniflare(dir, {});
+    const trace = createTrace({
+      token_configured: false,
+      r2_has_blob: false,
+      rejected: 0,
+      unauthorized_access: false,
+      authorized_done: false,
+    });
+    try {
+      // Landing page "/" and "/api/health" still respond 200 without leaking data.
+      expect((await fetch(`${uncfg.origin}/`)).status).toBe(200);
+      expect((await fetch(`${uncfg.apiUrl}/health`)).status).toBe(200);
+      // Data route fails closed with 503.
+      const res503 = await fetch(`${uncfg.apiUrl}/b/${hash}`, { method: "PUT", body });
+      expect(res503.status).toBe(503);
+      trace.step("request_while_unconfigured", { rejected: 1, r2_has_blob: false, unauthorized_access: false });
+    } finally {
+      await uncfg.mf.dispose();
+    }
+
+    // 2. Configured Worker (`CLOUDCACHE_TOKEN`) rejects missing/wrong token (401), allows matching Bearer token.
+    const cfgd = await startWorkerMiniflare(dir, { token: TEST_TOKEN });
+    try {
+      trace.step("configure_token", { token_configured: true });
+
+      const noAuth = await fetch(`${cfgd.apiUrl}/b/${hash}`, { method: "PUT", body });
+      expect(noAuth.status).toBe(401);
+      const wrongAuth = await fetch(`${cfgd.apiUrl}/b/${hash}`, {
+        method: "PUT",
+        headers: authHeaders("wrong-token"),
+        body,
+      });
+      expect(wrongAuth.status).toBe(401);
+      trace.step("request_bad_token", { rejected: 2, r2_has_blob: false, unauthorized_access: false });
+
+      const okPut = await fetch(`${cfgd.apiUrl}/b/${hash}`, {
+        method: "PUT",
+        headers: authHeaders(),
+        body,
+      });
+      expect(okPut.status).toBe(200);
+      trace.step("authorized_put", { r2_has_blob: true });
+
+      const okGet = await fetch(`${cfgd.apiUrl}/b/${hash}`, { headers: authHeaders() });
+      expect(okGet.status).toBe(200);
+      expect(new Uint8Array(await okGet.arrayBuffer())).toEqual(body);
+      trace.step("authorized_get", { authorized_done: true });
+
+      await expect(trace).toConformTo("specs/api-auth.spock", { model: "fixed" });
+    } finally {
+      await cfgd.mf.dispose();
+    }
+
+    // 3. Cloudflare Access mode (`AUTH_MODE = "access"`): rejects missing identity header (401), accepts Access JWT.
+    const acc = await startWorkerMiniflare(dir, { authMode: "access" });
+    try {
+      expect((await fetch(`${acc.apiUrl}/b/${hash}`, { method: "PUT", body })).status).toBe(401);
+      expect(
+        (
+          await fetch(`${acc.apiUrl}/b/${hash}`, {
+            method: "PUT",
+            headers: { "cf-access-jwt-assertion": "eyJ.mock.jwt" },
+            body,
+          })
+        ).status,
+      ).toBe(200);
+    } finally {
+      await acc.mf.dispose();
       await rm(dir, { recursive: true, force: true });
     }
   });

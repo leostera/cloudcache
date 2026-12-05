@@ -159,8 +159,19 @@ pub struct BlobStore {
     pub stats: CacheStats,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct HttpAuth {
+    pub bearer_token: Option<String>,
+    pub access_jwt: Option<String>,
+}
+
 impl BlobStore {
-    pub fn new(cache_dir: PathBuf, max_bytes: u64, remote_url: Option<String>) -> Result<Self> {
+    pub fn new(
+        cache_dir: PathBuf,
+        max_bytes: u64,
+        remote_url: Option<String>,
+        auth: &HttpAuth,
+    ) -> Result<Self> {
         fs::create_dir_all(&cache_dir)?;
         let mut lru = LruState::new();
         for entry in WalkDir::new(&cache_dir).min_depth(3).max_depth(3) {
@@ -178,7 +189,7 @@ impl BlobStore {
                 lru.insert(hash, meta.len(), true);
             }
         }
-        let http = build_http_client(64)?;
+        let http = build_http_client(64, auth)?;
         Ok(Self {
             cache_dir,
             max_bytes,
@@ -398,7 +409,7 @@ impl BlobStore {
     }
 }
 
-pub fn build_http_client(pool_max_idle: usize) -> Result<reqwest::Client> {
+pub fn build_http_client(pool_max_idle: usize, auth: &HttpAuth) -> Result<reqwest::Client> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let (Ok(id), Ok(secret)) = (
         std::env::var("CF_ACCESS_CLIENT_ID"),
@@ -413,13 +424,13 @@ pub fn build_http_client(pool_max_idle: usize) -> Result<reqwest::Client> {
             reqwest::header::HeaderValue::from_str(&secret)?,
         );
     }
-    if let Ok(jwt) = std::env::var("CF_ACCESS_TOKEN") {
+    if let Some(jwt) = &auth.access_jwt {
         headers.insert(
             "cf-access-jwt-assertion",
-            reqwest::header::HeaderValue::from_str(&jwt)?,
+            reqwest::header::HeaderValue::from_str(jwt)?,
         );
     }
-    if let Ok(token) = std::env::var("CLOUDCACHE_TOKEN") {
+    if let Some(token) = &auth.bearer_token {
         headers.insert(
             reqwest::header::AUTHORIZATION,
             reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))?,

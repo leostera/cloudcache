@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
-use crate::blob_store::build_http_client;
+use crate::blob_store::{HttpAuth, build_http_client};
 use crate::manifest::{BlobHash, EntryKind, Manifest, blob_path};
 
 const MULTIPART_THRESHOLD: u64 = 32 * 1024 * 1024;
@@ -41,6 +41,7 @@ pub async fn push_manifest(
     manifest_path: &Path,
     store_dir: &Path,
     remote_url: &str,
+    auth: &HttpAuth,
     manifest_name: Option<&str>,
     concurrency: usize,
 ) -> Result<()> {
@@ -66,7 +67,7 @@ pub async fn push_manifest(
         }
     }
 
-    let http = build_http_client(concurrency)?;
+    let http = build_http_client(concurrency, auth)?;
 
     // 1. Check which blobs are missing on remote in batches of 150.
     let mut missing_set: HashSet<BlobHash> = HashSet::new();
@@ -220,10 +221,15 @@ async fn upload_one(
     Ok(())
 }
 
-pub async fn fetch_remote_manifest(remote_url: &str, name: &str, dest: &Path) -> Result<()> {
+pub async fn fetch_remote_manifest(
+    remote_url: &str,
+    auth: &HttpAuth,
+    name: &str,
+    dest: &Path,
+) -> Result<()> {
     let remote = remote_url.trim_end_matches('/');
     let url = format!("{remote}/m/{name}");
-    let http = build_http_client(4)?;
+    let http = build_http_client(4, auth)?;
     let resp = http.get(&url).send().await?;
     if !resp.status().is_success() {
         bail!("GET {url} returned {}", resp.status());

@@ -3,30 +3,105 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 
 interface Env {
   BUCKET: R2Bucket;
+  /** Shared Bearer token set via `wrangler secret put CLOUDCACHE_TOKEN`. */
   CLOUDCACHE_TOKEN?: string;
+  /**
+   * Optional explicit auth mode when CLOUDCACHE_TOKEN is not set:
+   * - "access": behind Cloudflare Access (requires cf-access-jwt-assertion header)
+   * - "none": local dev / Miniflare testing only
+   * If neither CLOUDCACHE_TOKEN nor AUTH_MODE is set, all /api/* routes fail closed (503).
+   */
+  AUTH_MODE?: string;
 }
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 const NAME_SAFE = /^[a-zA-Z0-9._-]{1,128}$/;
 
+async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const ba = new Uint8Array(da);
+  const bb = new Uint8Array(db);
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) {
+    diff |= ba[i]! ^ bb[i]!;
+  }
+  return diff === 0;
+}
+
+async function authorize(request: Request, env: Env): Promise<Response | null> {
+  if (env.CLOUDCACHE_TOKEN && env.CLOUDCACHE_TOKEN.length > 0) {
+    const header = request.headers.get("authorization") ?? "";
+    if (!header.startsWith("Bearer ")) {
+      return new Response("unauthorized", {
+        status: 401,
+        headers: { "www-authenticate": 'Bearer realm="cloudcache"' },
+      });
+    }
+    const presented = header.slice("Bearer ".length);
+    if (!(await constantTimeEqual(presented, env.CLOUDCACHE_TOKEN))) {
+      return new Response("unauthorized", {
+        status: 401,
+        headers: { "www-authenticate": 'Bearer realm="cloudcache"' },
+      });
+    }
+    return null;
+  }
+
+  if (env.AUTH_MODE === "access") {
+    const hasAccessJwt = Boolean(
+      request.headers.get("cf-access-jwt-assertion") ||
+        request.headers.get("cf-access-authenticated-user-email"),
+    );
+    if (!hasAccessJwt) {
+      return new Response("unauthorized: missing Cloudflare Access identity", { status: 401 });
+    }
+    return null;
+  }
+
+  if (env.AUTH_MODE === "none") {
+    return null;
+  }
+
+  // Fail closed if deployed without configuring auth.
+  return new Response(
+    "misconfigured: set CLOUDCACHE_TOKEN secret or AUTH_MODE=access",
+    { status: 503 },
+  );
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (env.CLOUDCACHE_TOKEN) {
-      const auth = request.headers.get("authorization");
-      if (auth !== `Bearer ${env.CLOUDCACHE_TOKEN}`) {
-        return new Response("unauthorized", { status: 401 });
-      }
+    const url = new URL(request.url);
+    const fullPath = url.pathname;
+    const method = request.method;
+
+    // Website / root landing route (non-API).
+    if (fullPath === "/" && method === "GET") {
+      return new Response(
+        "cloudcache — content-addressed lazy build cache on Cloudflare R2\nAPI: /api/health\n",
+        { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } },
+      );
     }
 
-    const url = new URL(request.url);
-    const path = url.pathname;
-    const method = request.method;
+    if (!fullPath.startsWith("/api/")) {
+      return new Response("not found", { status: 404 });
+    }
+
+    const path = fullPath.slice("/api".length);
 
     if (method === "GET" && path === "/health") {
       return new Response("ok\n", { status: 200 });
     }
 
-    // Batch existence check: POST /has  body: ["<hash>", ...]  -> { "missing": [...] }
+    // Enforce authorization on every /api/* endpoint other than /api/health.
+    const authErr = await authorize(request, env);
+    if (authErr) return authErr;
+
+    // Batch existence check: POST /api/has  body: ["<hash>", ...] -> { "missing": [...] }
     if (method === "POST" && path === "/has") {
       const hashes = (await request.json()) as unknown;
       if (!Array.isArray(hashes) || hashes.length > 200) {
@@ -49,7 +124,7 @@ export default {
       return Response.json({ missing });
     }
 
-    // Content-addressed blobs & package packs: GET/HEAD/PUT /b/<blake3-hex>
+    // Content-addressed blobs & package packs: GET/HEAD/PUT /api/b/<blake3-hex>
     if (path.startsWith("/b/")) {
       const hash = path.slice(3);
       if (!HEX_64.test(hash)) {
@@ -118,7 +193,7 @@ export default {
       return new Response("bad multipart route", { status: 400 });
     }
 
-    // Named tree manifests: GET/PUT /m/<name>
+    // Named tree manifests: GET/PUT /api/m/<name>
     if (path.startsWith("/m/")) {
       const name = path.slice(3);
       if (!NAME_SAFE.test(name)) {

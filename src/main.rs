@@ -1,4 +1,5 @@
 mod blob_store;
+mod config;
 mod manifest;
 mod mock_remote;
 mod push;
@@ -14,7 +15,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 
-use crate::blob_store::BlobStore;
+use crate::blob_store::{BlobStore, HttpAuth};
+use crate::config::Config;
 use crate::manifest::{Manifest, ingest_dir};
 use crate::vfs::CloudCacheFs;
 
@@ -26,7 +28,39 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ConfigCmd {
+    /// Configure this machine's CloudCache endpoint and token (~/.cloudcache/config.toml).
+    Set {
+        /// Remote API base URL (e.g. https://cloudcache.leostera.dev/api).
+        #[arg(long)]
+        remote: Option<String>,
+        /// Bearer access token (stored with 0600 permissions).
+        #[arg(long)]
+        token: Option<String>,
+        /// Clear the stored bearer token.
+        #[arg(long, default_value_t = false)]
+        clear_token: bool,
+        /// Optional Cloudflare Access app URL for `cloudflared access token`.
+        #[arg(long)]
+        access_app: Option<String>,
+        /// Local LRU cache directory.
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Maximum local blob cache size in MiB.
+        #[arg(long)]
+        max_cache_mb: Option<u64>,
+    },
+    /// Show the current machine configuration (redacting stored token).
+    Show,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Manage per-machine CloudCache configuration (~/.cloudcache/config.toml).
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
     /// Walk a directory, deduplicate blobs (with package-aligned packs) into a CAS store, and emit a binary manifest.
     Ingest {
         /// Source directory to ingest (e.g. node_modules or target).
@@ -49,9 +83,9 @@ enum Cmd {
         /// Local CAS blob store directory.
         #[arg(long)]
         store: PathBuf,
-        /// Remote Worker base URL.
+        /// Remote Worker API base URL (defaults to config `remote`).
         #[arg(long)]
-        remote: String,
+        remote: Option<String>,
         /// Optional manifest name to publish at /m/<name> for teammates.
         #[arg(long)]
         name: Option<String>,
@@ -76,19 +110,19 @@ enum Cmd {
         /// Optional manifest file to mount (omit for an empty writable tree).
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Optional remote manifest name to fetch from --remote (/m/<name>).
+        /// Optional remote manifest name to fetch from remote (/m/<name>).
         #[arg(long)]
         manifest_name: Option<String>,
         /// Optional path to write updated manifest after committing dirty files.
         #[arg(long)]
         save_manifest: Option<PathBuf>,
-        /// Local bounded LRU blob cache directory.
+        /// Local bounded LRU blob cache directory (defaults to config `cache_dir` or ~/.cloudcache/cache).
         #[arg(long)]
-        cache: PathBuf,
-        /// Maximum local blob cache size in MiB.
-        #[arg(long, default_value_t = 256)]
-        max_cache_mb: u64,
-        /// Remote HTTP base URL (e.g. https://cloudcache.example.workers.dev).
+        cache: Option<PathBuf>,
+        /// Maximum local blob cache size in MiB (defaults to config `max_cache_mb` or 20480).
+        #[arg(long)]
+        max_cache_mb: Option<u64>,
+        /// Remote API base URL (defaults to config `remote`).
         #[arg(long)]
         remote: Option<String>,
         /// Directory where the NFSv3 filesystem will be mounted.
@@ -106,10 +140,71 @@ enum Cmd {
     },
 }
 
+fn resolve_auth(cfg: &Config) -> HttpAuth {
+    HttpAuth {
+        bearer_token: cfg.resolved_token(),
+        access_jwt: cfg.resolved_access_jwt(),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Config { cmd } => match cmd {
+            ConfigCmd::Set {
+                remote,
+                token,
+                clear_token,
+                access_app,
+                cache_dir,
+                max_cache_mb,
+            } => {
+                let mut cfg = Config::load()?;
+                if let Some(r) = remote {
+                    cfg.remote = Some(r);
+                }
+                if clear_token {
+                    cfg.token = None;
+                } else if let Some(t) = token {
+                    cfg.token = Some(t);
+                }
+                if let Some(a) = access_app {
+                    cfg.access_app = Some(a);
+                }
+                if let Some(c) = cache_dir {
+                    cfg.cache_dir = Some(c);
+                }
+                if let Some(m) = max_cache_mb {
+                    cfg.max_cache_mb = Some(m);
+                }
+                let path = cfg.save()?;
+                println!("saved config to {}", path.display());
+            }
+            ConfigCmd::Show => {
+                let path = Config::default_path()?;
+                let cfg = Config::load()?;
+                println!("config_path: {}", path.display());
+                println!("remote: {}", cfg.remote.as_deref().unwrap_or("<unset>"));
+                println!(
+                    "token: {}",
+                    if cfg.resolved_token().is_some() {
+                        "<set>"
+                    } else {
+                        "<unset>"
+                    }
+                );
+                println!(
+                    "access_app: {}",
+                    cfg.access_app.as_deref().unwrap_or("<unset>")
+                );
+                let cache_dir = cfg
+                    .cache_dir
+                    .unwrap_or_else(|| Config::default_cache_dir().unwrap_or_default());
+                println!("cache_dir: {}", cache_dir.display());
+                println!("max_cache_mb: {}", cfg.max_cache_mb.unwrap_or(20_480));
+            }
+        },
         Cmd::Ingest {
             source,
             store,
@@ -160,7 +255,20 @@ async fn main() -> Result<()> {
             name,
             concurrency,
         } => {
-            push::push_manifest(&manifest, &store, &remote, name.as_deref(), concurrency).await?;
+            let cfg = Config::load()?;
+            let remote_url = remote
+                .or_else(|| cfg.remote.clone())
+                .context("missing --remote and no `remote` set in ~/.cloudcache/config.toml")?;
+            let auth = resolve_auth(&cfg);
+            push::push_manifest(
+                &manifest,
+                &store,
+                &remote_url,
+                &auth,
+                name.as_deref(),
+                concurrency,
+            )
+            .await?;
         }
         Cmd::MockRemote {
             store,
@@ -181,16 +289,26 @@ async fn main() -> Result<()> {
             locallocks,
             command,
         } => {
+            let cfg = Config::load()?;
+            let auth = resolve_auth(&cfg);
+            let remote = remote.or_else(|| cfg.remote.clone());
+            let cache = match cache.or_else(|| cfg.cache_dir.clone()) {
+                Some(c) => c,
+                None => Config::default_cache_dir()?,
+            };
+            let max_cache_mb = max_cache_mb.or(cfg.max_cache_mb).unwrap_or(20_480);
+
             let t_load = Instant::now();
             let tree = match (&manifest, &manifest_name) {
                 (Some(p), _) => Manifest::read_from_file(p)?,
                 (None, Some(name)) => {
                     let remote_url = remote
                         .as_deref()
-                        .context("--manifest-name requires --remote")?;
+                        .context("--manifest-name requires --remote or config `remote`")?;
                     let cached_manifest = cache.join("manifests").join(format!("{name}.ccfs"));
                     if !cached_manifest.exists() {
-                        push::fetch_remote_manifest(remote_url, name, &cached_manifest).await?;
+                        push::fetch_remote_manifest(remote_url, &auth, name, &cached_manifest)
+                            .await?;
                     }
                     Manifest::read_from_file(&cached_manifest)?
                 }
@@ -204,6 +322,7 @@ async fn main() -> Result<()> {
                 blobs_dir,
                 max_cache_mb * 1024 * 1024,
                 remote,
+                &auth,
             )?);
             let fs = CloudCacheFs::from_manifest(tree, blobs.clone(), dirty_dir)?;
 
