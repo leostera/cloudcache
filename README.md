@@ -9,7 +9,7 @@ Instead of storing gigabytes of duplicated `node_modules` across every worktree 
 ### 1. Deploy your backend (Workers + R2 via `cf` CLI)
 
 ```sh
-npx cloudcache create my-cache --domain cloudcache.example.com
+npx cloudcache-cli create my-cache --domain cloudcache.example.com
 cd my-cache
 bun install
 bun run deploy
@@ -21,7 +21,7 @@ cf workers secrets update CLOUDCACHE_TOKEN --worker my-cache --type secret_text 
 For an internal team cache behind Cloudflare Access, pass `--auth access`:
 
 ```sh
-npx cloudcache create team-cache --domain cloudcache.internal.example.com --auth access
+npx cloudcache-cli create team-cache --domain cloudcache.internal.example.com --auth access
 ```
 
 ### 2. Install the CLI & point your machine at your backend

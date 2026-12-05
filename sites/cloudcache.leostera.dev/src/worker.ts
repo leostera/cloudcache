@@ -16,7 +16,7 @@ CloudCache uses the \`cf\` CLI (never wrangler).
 Personal / public instance (Bearer token auth):
 
 \`\`\`sh
-npx cloudcache create my-cache --domain cache.example.com
+npx cloudcache-cli create my-cache --domain cache.example.com
 cd my-cache
 bun install
 bun run deploy
@@ -28,7 +28,7 @@ cf workers secrets update CLOUDCACHE_TOKEN --worker my-cache --type secret_text 
 Team / internal instance behind Cloudflare Access:
 
 \`\`\`sh
-npx cloudcache create team-cache --domain cache.internal.example.com --auth access
+npx cloudcache-cli create team-cache --domain cache.internal.example.com --auth access
 cd team-cache
 bun install
 bun run deploy

@@ -132,19 +132,19 @@ cloudcache config set \\
         types: "cf workers types",
       },
       dependencies: {
-        cloudcache: `^${version}`,
+        "cloudcache-cli": `^${version}`,
       },
       devDependencies: TOOLING,
     }, null, 2)}\n`,
 
     "index.ts": `// This Worker is your CloudCache instance: it serves the landing page on / and the
-// content-addressed R2 blob & manifest API on /api/*. All of it comes from the \`cloudcache\`
+// content-addressed R2 blob & manifest API on /api/*. All of it comes from the \`cloudcache-cli\`
 // package, so upgrading is just a version bump and \`cf deploy\`.
-export { default } from "cloudcache/server";
+export { default } from "cloudcache-cli/server";
 `,
 
     "cloudflare.config.ts": `import { defineConfig } from "cf/config";
-import { cloudcache } from "cloudcache/cloudflare";
+import { cloudcache } from "cloudcache-cli/cloudflare";
 import * as entrypoint from "./index.ts" with { type: "cf-worker" };
 
 export default defineConfig({
@@ -204,14 +204,14 @@ ${authSteps}
 ## Upgrade
 
 \`\`\`sh
-bun add cloudcache@latest
+bun add cloudcache-cli@latest
 bun run deploy
 \`\`\`
 `,
   };
 }
 
-const USAGE = `Usage: cloudcache create <directory> [--name <worker-name>] [--domain <hostname>] [--auth token|access]
+const USAGE = `Usage: cloudcache-cli create <directory> [--name <worker-name>] [--domain <hostname>] [--auth token|access]
 
 Creates a small project that deploys a CloudCache Worker + R2 bucket to your Cloudflare account
 using the \`cf\` CLI. The Worker name defaults to the directory name.`;

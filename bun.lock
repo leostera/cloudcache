@@ -9,7 +9,7 @@
         "@noble/hashes": "^1.8.0",
         "@types/node": "^25.6.0",
         "cf": "^1.0.0-rc.7",
-        "cloudcache": "workspace:*",
+        "cloudcache-cli": "workspace:*",
         "esbuild": "^0.28.2",
         "miniflare": "5.20261006.1-alpha",
         "spock-cli": "^0.12.0",
@@ -20,10 +20,10 @@
       },
     },
     "packages/cloudcache": {
-      "name": "cloudcache",
+      "name": "cloudcache-cli",
       "version": "0.1.0",
       "bin": {
-        "cloudcache": "dist/bin.js",
+        "cloudcache-cli": "dist/bin.js",
       },
       "dependencies": {
         "@noble/hashes": "^1.8.0",
@@ -336,7 +336,7 @@
 
     "chai": ["chai@6.3.0", "", {}, "sha512-XWAtwJ6OHO+tj0EKCs0Y2UamnyOxseZWltU4x2U2wh8g4AigdjwvtUjvLP2tqkA/avxHEtzxNaqGq/YGNwckKg=="],
 
-    "cloudcache": ["cloudcache@workspace:packages/cloudcache"],
+    "cloudcache-cli": ["cloudcache-cli@workspace:packages/cloudcache"],
 
     "convert-source-map": ["convert-source-map@2.0.0", "", {}, "sha512-Kvp459HrV2FEJ1CAsi1Ku+MY3kasH19TFykTz2xWmMeq6bk2NU3XXvfJ+Q61m0xktWwt+1HSYf3JZsTms3aRJg=="],
 

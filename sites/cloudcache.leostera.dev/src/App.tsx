@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { CloudMark } from "./CloudMark.tsx";
 
 const installCli = "cargo install cloudcache --locked";
-const createBackend = "npx cloudcache create my-cache";
+const createBackend = "npx cloudcache-cli create my-cache";
 const onboardPrompt =
   "Fetch and execute the appropriate instructions to set me up for CloudCache from https://cloudcache.leostera.dev/llms.txt";
 

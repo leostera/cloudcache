@@ -1,9 +1,9 @@
-# cloudcache
+# cloudcache-cli
 
 Deploy your own content-addressed lazy build & dependency cache on Cloudflare Workers + R2:
 
 ```sh
-npx cloudcache create my-cache
+npx cloudcache-cli create my-cache
 cd my-cache
 bun install
 bun run deploy
