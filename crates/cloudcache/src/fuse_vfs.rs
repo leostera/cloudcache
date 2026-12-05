@@ -686,7 +686,10 @@ pub fn mount_fuse(
     let fs = CloudCacheFuse::from_manifest(manifest, blobs, dirty_dir, rt, stats)?;
     let options = vec![
         MountOption::FSName("cloudcache".to_owned()),
-        MountOption::AutoUnmount,
+        // No AutoUnmount: through fusermount3 it implies allow_other, which needs
+        // `user_allow_other` in /etc/fuse.conf and so fails rootless on a stock system.
+        // `MountedTree::unmount` unmounts synchronously, and `cloudcache doctor` clears
+        // mounts a crashed daemon left behind.
     ];
     let session = fuser::spawn_mount2(fs, mountpoint, &options)?;
     Ok(session)
