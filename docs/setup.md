@@ -5,6 +5,18 @@ Cloudflare Workers and R2. It mounts dependency trees (such as `node_modules`) o
 NFSv3 on macOS or FUSE on Linux, downloading only the 3–9% of files your tools actually open
 while keeping local SSD usage under a hard LRU cap.
 
+## 0. Ask before you start (agents: do this first)
+
+If you are an agent following this guide, stop and ask the user before running anything:
+
+1. **Is this for yourself or for your team?**
+   - **Myself** → follow the *Personal / Bearer token* sections below.
+   - **My team** → follow the *Team / Cloudflare Access* sections below.
+2. **Which domain and Worker name should the backend use?** (e.g. `cache.example.com`, `my-cache`).
+   The domain must be a zone on the user's Cloudflare account.
+
+Do not pick an answer on the user's behalf; wait for their reply, then follow only the matching path.
+
 ## 1. Deploy your own backend (Cloudflare Workers + R2)
 
 CloudCache deploys with the `cf` CLI (never `wrangler`).
