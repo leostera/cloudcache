@@ -1,6 +1,7 @@
 /target
 /dist
+/packages/*/dist
 /node_modules
-/worker/node_modules
+/packages/*/node_modules
 /.cloudflare
-/worker/.cloudflare
+/packages/*/.cloudflare

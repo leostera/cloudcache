@@ -28,7 +28,7 @@ async function startWorkerMiniflare(
 ): Promise<{ mf: Miniflare; origin: string; apiUrl: string }> {
   const outFile = join(workDir, `worker-${Math.random().toString(36).slice(2)}.mjs`);
   await build({
-    entryPoints: [resolve(ROOT, "worker/src/index.ts")],
+    entryPoints: [resolve(ROOT, "packages/cloudcache/src/server/index.ts")],
     outfile: outFile,
     bundle: true,
     format: "esm",

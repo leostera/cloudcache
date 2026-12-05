@@ -1,8 +1,41 @@
 import { blake3 } from "@noble/hashes/blake3.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
-interface Env {
-  BUCKET: R2Bucket;
+export interface R2UploadedPartLike {
+  partNumber: number;
+  etag: string;
+}
+
+export interface R2MultipartUploadLike {
+  readonly uploadId: string;
+  uploadPart(
+    partNumber: number,
+    value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string | Blob,
+  ): Promise<R2UploadedPartLike>;
+  complete(uploadedParts: R2UploadedPartLike[]): Promise<unknown>;
+}
+
+export interface R2ObjectLike {
+  readonly size: number;
+}
+
+export interface R2ObjectBodyLike extends R2ObjectLike {
+  readonly body: ReadableStream<Uint8Array>;
+}
+
+export interface R2BucketLike {
+  head(key: string): Promise<R2ObjectLike | null>;
+  get(key: string): Promise<R2ObjectBodyLike | null>;
+  put(
+    key: string,
+    value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string | Blob | null,
+  ): Promise<unknown>;
+  createMultipartUpload(key: string): Promise<R2MultipartUploadLike>;
+  resumeMultipartUpload(key: string, uploadId: string): R2MultipartUploadLike;
+}
+
+export interface CloudCacheEnv {
+  BUCKET: R2BucketLike;
   /** Shared Bearer token set via `cf workers secrets update`. */
   CLOUDCACHE_TOKEN?: string;
   /**
@@ -27,12 +60,12 @@ async function constantTimeEqual(a: string, b: string): Promise<boolean> {
   const bb = new Uint8Array(db);
   let diff = 0;
   for (let i = 0; i < ba.length; i++) {
-    diff |= ba[i]! ^ bb[i]!;
+    diff |= (ba[i] ?? 0) ^ (bb[i] ?? 0);
   }
   return diff === 0;
 }
 
-async function authorize(request: Request, env: Env): Promise<Response | null> {
+async function authorize(request: Request, env: CloudCacheEnv): Promise<Response | null> {
   if (env.CLOUDCACHE_TOKEN && env.CLOUDCACHE_TOKEN.length > 0) {
     const header = request.headers.get("authorization") ?? "";
     if (!header.startsWith("Bearer ")) {
@@ -73,8 +106,8 @@ async function authorize(request: Request, env: Env): Promise<Response | null> {
   );
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+const worker = {
+  async fetch(request: Request, env: CloudCacheEnv): Promise<Response> {
     const url = new URL(request.url);
     const fullPath = url.pathname;
     const method = request.method;
@@ -174,8 +207,13 @@ export default {
         return Response.json({ uploadId: upload.uploadId });
       }
       if (method === "PUT" && parts.length === 3) {
-        const uploadId = decodeURIComponent(parts[1]);
-        const partNumber = Number(parts[2]);
+        const rawUploadId = parts[1];
+        const rawPartNumber = parts[2];
+        if (!rawUploadId || !rawPartNumber) {
+          return new Response("bad multipart route", { status: 400 });
+        }
+        const uploadId = decodeURIComponent(rawUploadId);
+        const partNumber = Number(rawPartNumber);
         if (!Number.isInteger(partNumber) || partNumber < 1) {
           return new Response("invalid partNumber", { status: 400 });
         }
@@ -184,8 +222,12 @@ export default {
         return Response.json({ partNumber: uploaded.partNumber, etag: uploaded.etag });
       }
       if (method === "POST" && parts.length === 3 && parts[2] === "complete") {
-        const uploadId = decodeURIComponent(parts[1]);
-        const body = (await request.json()) as { parts: R2UploadedPart[] };
+        const rawUploadId = parts[1];
+        if (!rawUploadId) {
+          return new Response("bad multipart route", { status: 400 });
+        }
+        const uploadId = decodeURIComponent(rawUploadId);
+        const body = (await request.json()) as { parts: R2UploadedPartLike[] };
         const upload = env.BUCKET.resumeMultipartUpload(key, uploadId);
         await upload.complete(body.parts);
         return new Response("ok", { status: 200 });
@@ -220,4 +262,6 @@ export default {
 
     return new Response("not found", { status: 404 });
   },
-} satisfies ExportedHandler<Env>;
+};
+
+export default worker;
