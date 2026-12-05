@@ -1,6 +1,7 @@
 mod blob_store;
 mod manifest;
 mod mock_remote;
+mod push;
 mod vfs;
 
 use std::net::SocketAddr;
@@ -26,7 +27,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Walk a directory, deduplicate blobs into a CAS store, and emit a binary manifest.
+    /// Walk a directory, deduplicate blobs (with package-aligned packs) into a CAS store, and emit a binary manifest.
     Ingest {
         /// Source directory to ingest (e.g. node_modules or target).
         source: PathBuf,
@@ -36,6 +37,27 @@ enum Cmd {
         /// Output path for the binary manifest.
         #[arg(long)]
         manifest: PathBuf,
+        /// Disable package-aligned packing (store every file as its own blob).
+        #[arg(long, default_value_t = false)]
+        no_pack: bool,
+    },
+    /// Upload missing blobs from a manifest + local CAS store to a Cloudflare Worker remote.
+    Push {
+        /// Manifest file listing blobs to push.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Local CAS blob store directory.
+        #[arg(long)]
+        store: PathBuf,
+        /// Remote Worker base URL.
+        #[arg(long)]
+        remote: String,
+        /// Optional manifest name to publish at /m/<name> for teammates.
+        #[arg(long)]
+        name: Option<String>,
+        /// Concurrent upload workers.
+        #[arg(long, default_value_t = 64)]
+        concurrency: usize,
     },
     /// Run a local HTTP remote server simulating a Cloudflare Worker + R2 bucket.
     MockRemote {
@@ -54,6 +76,9 @@ enum Cmd {
         /// Optional manifest file to mount (omit for an empty writable tree).
         #[arg(long)]
         manifest: Option<PathBuf>,
+        /// Optional remote manifest name to fetch from --remote (/m/<name>).
+        #[arg(long)]
+        manifest_name: Option<String>,
         /// Optional path to write updated manifest after committing dirty files.
         #[arg(long)]
         save_manifest: Option<PathBuf>,
@@ -63,7 +88,7 @@ enum Cmd {
         /// Maximum local blob cache size in MiB.
         #[arg(long, default_value_t = 256)]
         max_cache_mb: u64,
-        /// Remote HTTP base URL (e.g. http://127.0.0.1:8787).
+        /// Remote HTTP base URL (e.g. https://cloudcache.example.workers.dev).
         #[arg(long)]
         remote: Option<String>,
         /// Directory where the NFSv3 filesystem will be mounted.
@@ -89,14 +114,16 @@ async fn main() -> Result<()> {
             source,
             store,
             manifest,
+            no_pack,
         } => {
             let t0 = Instant::now();
-            let r = ingest_dir(&source, &store, &manifest)?;
+            let r = ingest_dir(&source, &store, &manifest, !no_pack)?;
             let elapsed = t0.elapsed();
             println!(
-                "ingested {} in {:.2}s",
+                "ingested {} in {:.2}s (pack={})",
                 source.display(),
-                elapsed.as_secs_f64()
+                elapsed.as_secs_f64(),
+                !no_pack
             );
             println!(
                 "  entries:  {} dirs, {} files, {} symlinks",
@@ -108,13 +135,15 @@ async fn main() -> Result<()> {
                 r.logical_bytes
             );
             println!(
-                "  unique:   {} blobs, {:.1} MiB ({:.1}% of logical)",
+                "  objects:  {} total ({} packs, {} standalone), {:.1} MiB ({:.1}% of logical)",
                 r.unique_blobs_in_tree,
+                r.pack_count,
+                r.standalone_count,
                 mib(r.unique_bytes_in_tree),
                 pct(r.unique_bytes_in_tree, r.logical_bytes)
             );
             println!(
-                "  new:      {} blobs, {:.1} MiB written to store",
+                "  new:      {} objects, {:.1} MiB written to store",
                 r.new_blobs_written,
                 mib(r.new_bytes_written)
             );
@@ -123,6 +152,15 @@ async fn main() -> Result<()> {
                 mib(r.manifest_bytes),
                 manifest.display()
             );
+        }
+        Cmd::Push {
+            manifest,
+            store,
+            remote,
+            name,
+            concurrency,
+        } => {
+            push::push_manifest(&manifest, &store, &remote, name.as_deref(), concurrency).await?;
         }
         Cmd::MockRemote {
             store,
@@ -133,6 +171,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Run {
             manifest,
+            manifest_name,
             save_manifest,
             cache,
             max_cache_mb,
@@ -143,9 +182,19 @@ async fn main() -> Result<()> {
             command,
         } => {
             let t_load = Instant::now();
-            let tree = match &manifest {
-                Some(p) => Manifest::read_from_file(p)?,
-                None => Manifest::empty_root(),
+            let tree = match (&manifest, &manifest_name) {
+                (Some(p), _) => Manifest::read_from_file(p)?,
+                (None, Some(name)) => {
+                    let remote_url = remote
+                        .as_deref()
+                        .context("--manifest-name requires --remote")?;
+                    let cached_manifest = cache.join("manifests").join(format!("{name}.ccfs"));
+                    if !cached_manifest.exists() {
+                        push::fetch_remote_manifest(remote_url, name, &cached_manifest).await?;
+                    }
+                    Manifest::read_from_file(&cached_manifest)?
+                }
+                (None, None) => Manifest::empty_root(),
             };
             let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
@@ -262,7 +311,6 @@ fn unmount_nfs(mountpoint: &Path) -> Result<()> {
         .output()
         .context("spawn /sbin/umount")?;
     if !out.status.success() {
-        // Retry with -f if macOS still holds a transient lookup ref.
         let out2 = Command::new("/sbin/umount")
             .arg("-f")
             .arg(mountpoint)

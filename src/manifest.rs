@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -7,13 +7,21 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use walkdir::WalkDir;
 
-const MAGIC: &[u8; 8] = b"CCFS0001";
+const MAGIC: &[u8; 8] = b"CCFS0002";
+
+/// Files larger than this stay standalone blobs (so reading a package's package.json
+/// never downloads a 130 MiB native binary like workerd).
+const PACK_FILE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum assembled size of a single package pack blob.
+const PACK_TARGET_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlobHash(pub [u8; 32]);
 
 impl BlobHash {
-    pub fn to_hex(&self) -> String {
+    pub const EMPTY: Self = Self([0u8; 32]);
+
+    pub fn to_hex(self) -> String {
         let mut s = String::with_capacity(64);
         for b in self.0 {
             use std::fmt::Write as _;
@@ -44,8 +52,15 @@ impl std::fmt::Debug for BlobHash {
 #[derive(Clone, Debug)]
 pub enum EntryKind {
     Dir,
-    File { hash: BlobHash, size: u64 },
-    Symlink { target: Vec<u8> },
+    /// File bytes live at `[blob_offset .. blob_offset + size]` inside `b/<blob_hash>`.
+    File {
+        blob_hash: BlobHash,
+        blob_offset: u64,
+        size: u64,
+    },
+    Symlink {
+        target: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +86,8 @@ pub struct IngestReport {
     pub logical_bytes: u64,
     pub unique_blobs_in_tree: u64,
     pub unique_bytes_in_tree: u64,
+    pub pack_count: u64,
+    pub standalone_count: u64,
     pub new_blobs_written: u64,
     pub new_bytes_written: u64,
     pub manifest_bytes: u64,
@@ -81,10 +98,41 @@ pub fn blob_path(store_dir: &Path, hash: &BlobHash) -> PathBuf {
     store_dir.join(&hex[0..2]).join(&hex[2..4]).join(&hex)
 }
 
+/// Derive a deterministic package grouping key from a path relative to the tree root.
+/// - pnpm: `.pnpm/<pkg@ver>/...` -> `.pnpm/<pkg@ver>`
+/// - scoped npm/bun: `@scope/<pkg>/...` -> `@scope/<pkg>`
+/// - unscoped npm/bun: `<pkg>/...` -> `<pkg>`
+fn package_group_key(rel: &Path) -> String {
+    let mut comps = rel.components().filter_map(|c| c.as_os_str().to_str());
+    let Some(first) = comps.next() else {
+        return String::new();
+    };
+    if first == ".pnpm" {
+        if let Some(second) = comps.next() {
+            return format!(".pnpm/{second}");
+        }
+        return ".pnpm".to_owned();
+    }
+    if first.starts_with('@') {
+        if let Some(second) = comps.next() {
+            return format!("{first}/{second}");
+        }
+        return first.to_owned();
+    }
+    first.to_owned()
+}
+
+struct PendingSmallFile {
+    entry_idx: usize,
+    rel_path: PathBuf,
+    abs_path: PathBuf,
+}
+
 pub fn ingest_dir(
     source_dir: &Path,
     blob_store_dir: &Path,
     manifest_out: &Path,
+    pack_small_files: bool,
 ) -> Result<IngestReport> {
     fs::create_dir_all(blob_store_dir)?;
     if let Some(parent) = manifest_out.parent() {
@@ -101,7 +149,6 @@ pub fn ingest_dir(
     let mut path_to_id: HashMap<PathBuf, u64> = HashMap::new();
     let mut next_id: u64 = 1;
 
-    // Root directory always has id 1, parent_id 1.
     let root_id = next_id;
     next_id += 1;
     path_to_id.insert(source_dir.to_path_buf(), root_id);
@@ -122,12 +169,15 @@ pub fn ingest_dir(
         logical_bytes: 0,
         unique_blobs_in_tree: 0,
         unique_bytes_in_tree: 0,
+        pack_count: 0,
+        standalone_count: 0,
         new_blobs_written: 0,
         new_bytes_written: 0,
         manifest_bytes: 0,
     };
 
     let mut seen_blobs: HashSet<BlobHash> = HashSet::new();
+    let mut small_groups: BTreeMap<String, Vec<PendingSmallFile>> = BTreeMap::new();
     let mut buf = vec![0u8; 256 * 1024];
 
     for entry in WalkDir::new(source_dir).follow_links(false).min_depth(1) {
@@ -159,28 +209,55 @@ pub fn ingest_dir(
             }
         } else if file_type.is_file() {
             let size = meta.len();
-            let hash = hash_file(path, &mut buf)?;
             report.file_count += 1;
             report.logical_bytes += size;
 
-            if seen_blobs.insert(hash) {
-                report.unique_blobs_in_tree += 1;
-                report.unique_bytes_in_tree += size;
-                let dest = blob_path(blob_store_dir, &hash);
-                if !dest.exists() {
-                    if let Some(p) = dest.parent() {
-                        fs::create_dir_all(p)?;
+            if size == 0 {
+                EntryKind::File {
+                    blob_hash: BlobHash::EMPTY,
+                    blob_offset: 0,
+                    size: 0,
+                }
+            } else if pack_small_files && size <= PACK_FILE_MAX_BYTES {
+                let rel = path.strip_prefix(source_dir)?.to_path_buf();
+                let group = package_group_key(&rel);
+                let entry_idx = entries.len();
+                small_groups.entry(group).or_default().push(PendingSmallFile {
+                    entry_idx,
+                    rel_path: rel,
+                    abs_path: path.to_path_buf(),
+                });
+                // Placeholder patched once its package pack is finalized.
+                EntryKind::File {
+                    blob_hash: BlobHash::EMPTY,
+                    blob_offset: 0,
+                    size,
+                }
+            } else {
+                let hash = hash_file(path, &mut buf)?;
+                if seen_blobs.insert(hash) {
+                    report.unique_blobs_in_tree += 1;
+                    report.unique_bytes_in_tree += size;
+                    report.standalone_count += 1;
+                    let dest = blob_path(blob_store_dir, &hash);
+                    if !dest.exists() {
+                        if let Some(p) = dest.parent() {
+                            fs::create_dir_all(p)?;
+                        }
+                        let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+                        fs::copy(path, &tmp)?;
+                        fs::rename(&tmp, &dest)?;
+                        report.new_blobs_written += 1;
+                        report.new_bytes_written += size;
                     }
-                    let tmp = dest.with_extension("tmp");
-                    fs::copy(path, &tmp)?;
-                    fs::rename(&tmp, &dest)?;
-                    report.new_blobs_written += 1;
-                    report.new_bytes_written += size;
+                }
+                EntryKind::File {
+                    blob_hash: hash,
+                    blob_offset: 0,
+                    size,
                 }
             }
-            EntryKind::File { hash, size }
         } else {
-            // Skip sockets, fifos, device nodes.
             continue;
         };
 
@@ -193,6 +270,90 @@ pub fn ingest_dir(
             mtime_nanos,
             kind,
         });
+    }
+
+    // Assemble deterministic package-aligned packs.
+    for (_group, mut files) in small_groups {
+        files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let mut pack_bytes: Vec<u8> = Vec::new();
+        let mut pack_members: Vec<(usize, u64, u64)> = Vec::new(); // (entry_idx, offset, size)
+        let mut in_pack_dedup: HashMap<BlobHash, u64> = HashMap::new();
+
+        let flush_pack = |pack_bytes: &mut Vec<u8>,
+                          pack_members: &mut Vec<(usize, u64, u64)>,
+                          in_pack_dedup: &mut HashMap<BlobHash, u64>,
+                          entries: &mut [ManifestEntry],
+                          seen_blobs: &mut HashSet<BlobHash>,
+                          report: &mut IngestReport|
+         -> Result<()> {
+            if pack_members.is_empty() {
+                return Ok(());
+            }
+            let pack_hash = BlobHash(*blake3::hash(pack_bytes).as_bytes());
+            let pack_size = pack_bytes.len() as u64;
+            if seen_blobs.insert(pack_hash) {
+                report.unique_blobs_in_tree += 1;
+                report.unique_bytes_in_tree += pack_size;
+                report.pack_count += 1;
+                let dest = blob_path(blob_store_dir, &pack_hash);
+                if !dest.exists() {
+                    if let Some(p) = dest.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+                    fs::write(&tmp, &*pack_bytes)?;
+                    fs::rename(&tmp, &dest)?;
+                    report.new_blobs_written += 1;
+                    report.new_bytes_written += pack_size;
+                }
+            }
+            for (idx, offset, size) in pack_members.drain(..) {
+                entries[idx].kind = EntryKind::File {
+                    blob_hash: pack_hash,
+                    blob_offset: offset,
+                    size,
+                };
+            }
+            pack_bytes.clear();
+            in_pack_dedup.clear();
+            Ok(())
+        };
+
+        for f in files {
+            let data = fs::read(&f.abs_path)
+                .with_context(|| format!("read {}", f.abs_path.display()))?;
+            let actual_size = data.len() as u64;
+            if !pack_bytes.is_empty() && pack_bytes.len() + data.len() > PACK_TARGET_BYTES {
+                flush_pack(
+                    &mut pack_bytes,
+                    &mut pack_members,
+                    &mut in_pack_dedup,
+                    &mut entries,
+                    &mut seen_blobs,
+                    &mut report,
+                )?;
+            }
+            let file_hash = BlobHash(*blake3::hash(&data).as_bytes());
+            let offset = if let Some(&existing_off) = in_pack_dedup.get(&file_hash) {
+                existing_off
+            } else {
+                let off = pack_bytes.len() as u64;
+                pack_bytes.extend_from_slice(&data);
+                in_pack_dedup.insert(file_hash, off);
+                off
+            };
+            pack_members.push((f.entry_idx, offset, actual_size));
+        }
+
+        flush_pack(
+            &mut pack_bytes,
+            &mut pack_members,
+            &mut in_pack_dedup,
+            &mut entries,
+            &mut seen_blobs,
+            &mut report,
+        )?;
     }
 
     let manifest = Manifest { entries };
@@ -233,7 +394,7 @@ impl Manifest {
     }
 
     pub fn write_to_file(&self, path: &Path) -> Result<()> {
-        let tmp = path.with_extension("tmp");
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         let file = File::create(&tmp)?;
         let mut w = BufWriter::new(file);
         w.write_all(MAGIC)?;
@@ -250,9 +411,14 @@ impl Manifest {
                 EntryKind::Dir => {
                     w.write_all(&[0u8])?;
                 }
-                EntryKind::File { hash, size } => {
+                EntryKind::File {
+                    blob_hash,
+                    blob_offset,
+                    size,
+                } => {
                     w.write_all(&[1u8])?;
-                    w.write_all(&hash.0)?;
+                    w.write_all(&blob_hash.0)?;
+                    w.write_all(&blob_offset.to_le_bytes())?;
                     w.write_all(&size.to_le_bytes())?;
                 }
                 EntryKind::Symlink { target } => {
@@ -274,7 +440,7 @@ impl Manifest {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
         if &magic != MAGIC {
-            bail!("bad manifest magic");
+            bail!("bad manifest magic (expected CCFS0002)");
         }
         let count = read_u64(&mut r)? as usize;
         let mut entries = Vec::with_capacity(count);
@@ -294,9 +460,11 @@ impl Manifest {
                 1 => {
                     let mut hash = [0u8; 32];
                     r.read_exact(&mut hash)?;
+                    let blob_offset = read_u64(&mut r)?;
                     let size = read_u64(&mut r)?;
                     EntryKind::File {
-                        hash: BlobHash(hash),
+                        blob_hash: BlobHash(hash),
+                        blob_offset,
                         size,
                     }
                 }

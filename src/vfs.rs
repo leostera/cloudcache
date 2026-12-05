@@ -15,7 +15,7 @@ use nfsserve::nfs::{
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use parking_lot::{Mutex, RwLock};
 
-use crate::blob_store::{BlobStore, read_file_range};
+use crate::blob_store::{BlobStore, read_exact_slice, read_file_range};
 use crate::manifest::{BlobHash, EntryKind, Manifest, ManifestEntry};
 
 #[derive(Default)]
@@ -62,8 +62,15 @@ impl FsStats {
 
 #[derive(Clone)]
 enum FileBacking {
-    Blob { hash: BlobHash, size: u64 },
-    Dirty { path: PathBuf, size: u64 },
+    Blob {
+        blob_hash: BlobHash,
+        blob_offset: u64,
+        size: u64,
+    },
+    Dirty {
+        path: PathBuf,
+        size: u64,
+    },
 }
 
 enum InodeKind {
@@ -107,18 +114,22 @@ impl CloudCacheFs {
         let mut file_count = 0u64;
         let mut logical_bytes = 0u64;
 
-        // First pass: create all inodes.
         for e in &manifest.entries {
             max_id = max_id.max(e.id);
             let kind = match &e.kind {
                 EntryKind::Dir => InodeKind::Dir {
                     children: HashMap::new(),
                 },
-                EntryKind::File { hash, size } => {
+                EntryKind::File {
+                    blob_hash,
+                    blob_offset,
+                    size,
+                } => {
                     file_count += 1;
                     logical_bytes += *size;
                     InodeKind::File(FileBacking::Blob {
-                        hash: *hash,
+                        blob_hash: *blob_hash,
+                        blob_offset: *blob_offset,
                         size: *size,
                     })
                 }
@@ -141,7 +152,6 @@ impl CloudCacheFs {
             );
         }
 
-        // Second pass: attach children to parent directories.
         for e in &manifest.entries {
             if e.id == 1 {
                 continue;
@@ -174,7 +184,6 @@ impl CloudCacheFs {
     }
 
     pub async fn commit_to_manifest(&self) -> Result<Manifest> {
-        // Snapshot dirty files to hash & store in BlobStore, then emit clean Manifest.
         let dirty_files: Vec<(u64, PathBuf)> = {
             let tree = self.tree.read();
             tree.inodes
@@ -196,7 +205,6 @@ impl CloudCacheFs {
             committed.insert(id, (hash, size));
         }
 
-        // Rebuild manifest by traversing from root (1).
         let tree = self.tree.read();
         let mut entries = Vec::with_capacity(tree.inodes.len());
         let mut stack = vec![(1u64, 1u64, Vec::new())];
@@ -211,17 +219,27 @@ impl CloudCacheFs {
                     }
                     EntryKind::Dir
                 }
-                InodeKind::File(FileBacking::Blob { hash, size }) => EntryKind::File {
-                    hash: *hash,
+                InodeKind::File(FileBacking::Blob {
+                    blob_hash,
+                    blob_offset,
+                    size,
+                }) => EntryKind::File {
+                    blob_hash: *blob_hash,
+                    blob_offset: *blob_offset,
                     size: *size,
                 },
                 InodeKind::File(FileBacking::Dirty { .. }) => {
-                    let (hash, size) = committed[&id];
-                    EntryKind::File { hash, size }
+                    let (blob_hash, size) = committed[&id];
+                    EntryKind::File {
+                        blob_hash,
+                        blob_offset: 0,
+                        size,
+                    }
                 }
-                InodeKind::Symlink { target } => EntryKind::Symlink {
+                InodeKind::Symlink { target } => InodeKind::Symlink {
                     target: target.clone(),
-                },
+                }
+                .into_entry_kind(),
             };
             entries.push(ManifestEntry {
                 id,
@@ -270,12 +288,16 @@ impl CloudCacheFs {
             let inode = tree.inodes.get(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
             match &inode.kind {
                 InodeKind::File(FileBacking::Dirty { path, .. }) => return Ok(path.clone()),
-                InodeKind::File(FileBacking::Blob { hash, size }) => (*hash, *size),
+                InodeKind::File(FileBacking::Blob {
+                    blob_hash,
+                    blob_offset,
+                    size,
+                }) => (*blob_hash, *blob_offset, *size),
                 _ => return Err(nfsstat3::NFS3ERR_ISDIR),
             }
         };
 
-        let (hash, size) = existing;
+        let (blob_hash, blob_offset, size) = existing;
         let dst = self.dirty_path(id);
         if size == 0 {
             tokio::fs::write(&dst, &[])
@@ -284,12 +306,24 @@ impl CloudCacheFs {
         } else {
             let src = self
                 .blobs
-                .ensure_local(hash)
+                .ensure_local(blob_hash)
                 .await
                 .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            tokio::fs::copy(&src, &dst)
+            if blob_offset == 0 && tokio::fs::metadata(&src).await.map(|m| m.len()).unwrap_or(0) == size {
+                tokio::fs::copy(&src, &dst)
+                    .await
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            } else {
+                let bytes = tokio::task::spawn_blocking(move || {
+                    read_exact_slice(&src, blob_offset, size as usize)
+                })
                 .await
+                .map_err(|_| nfsstat3::NFS3ERR_IO)?
                 .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                tokio::fs::write(&dst, &bytes)
+                    .await
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            }
         }
 
         let mut tree = self.tree.write();
@@ -300,6 +334,15 @@ impl CloudCacheFs {
             });
         }
         Ok(dst)
+    }
+}
+
+impl InodeKind {
+    fn into_entry_kind(self) -> EntryKind {
+        match self {
+            InodeKind::Symlink { target } => EntryKind::Symlink { target },
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -384,16 +427,20 @@ impl NFSFileSystem for CloudCacheFs {
         };
 
         match backing {
-            FileBacking::Blob { hash, size } => {
+            FileBacking::Blob {
+                blob_hash,
+                blob_offset,
+                size,
+            } => {
                 if size == 0 || offset >= size {
                     return Ok((Vec::new(), true));
                 }
                 let data = self
                     .blobs
-                    .read_range(hash, offset, count)
+                    .read_slice(blob_hash, blob_offset, size, offset, count)
                     .await
                     .map_err(|e| {
-                        eprintln!("read error for blob {hash:?}: {e:#}");
+                        eprintln!("read error for blob {blob_hash:?}: {e:#}");
                         nfsstat3::NFS3ERR_IO
                     })?;
                 let eof = offset + data.len() as u64 >= size;
@@ -419,7 +466,11 @@ impl NFSFileSystem for CloudCacheFs {
         let owned = data.to_vec();
         let end_pos = offset + owned.len() as u64;
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            let f = OpenOptions::new().write(true).create(true).open(&dirty_path)?;
+            let f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&dirty_path)?;
             f.write_all_at(&owned, offset)
         })
         .await
@@ -428,10 +479,10 @@ impl NFSFileSystem for CloudCacheFs {
 
         let mut tree = self.tree.write();
         let inode = tree.inodes.get_mut(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-        if let InodeKind::File(FileBacking::Dirty { size, .. }) = &mut inode.kind {
-            if end_pos > *size {
-                *size = end_pos;
-            }
+        if let InodeKind::File(FileBacking::Dirty { size, .. }) = &mut inode.kind
+            && end_pos > *size
+        {
+            *size = end_pos;
         }
         inode.mtime = now_nfstime();
         Ok(self.inode_attr(inode))
@@ -449,7 +500,6 @@ impl NFSFileSystem for CloudCacheFs {
             set_mode3::Void => 0o644,
         };
 
-        // Check if file already exists in dir.
         let existing_id = {
             let tree = self.tree.read();
             let dir = tree.inodes.get(&dirid).ok_or(nfsstat3::NFS3ERR_NOENT)?;
@@ -785,7 +835,6 @@ fn now_nfstime() -> nfstime3 {
 }
 
 fn current_uid_gid() -> (u32, u32) {
-    // Read uid/gid from our home directory metadata without needing libc.
     use std::os::unix::fs::MetadataExt;
     if let Ok(home) = std::env::var("HOME")
         && let Ok(meta) = fs::metadata(home)

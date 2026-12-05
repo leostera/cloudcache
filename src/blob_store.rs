@@ -94,14 +94,12 @@ impl LruState {
                 break;
             };
             if Some(hash) == protect {
-                // Skip protecting the just-fetched entry; if queue empties we stop.
                 continue;
             }
             let Some(&(size, cur_gen)) = self.entries.get(&hash) else {
                 continue;
             };
             if cur_gen != g {
-                // Stale queue entry from an older touch.
                 continue;
             }
             self.entries.remove(&hash);
@@ -126,7 +124,6 @@ impl BlobStore {
     pub fn new(cache_dir: PathBuf, max_bytes: u64, remote_url: Option<String>) -> Result<Self> {
         fs::create_dir_all(&cache_dir)?;
         let mut lru = LruState::new();
-        // Scan existing blobs on disk so warm restarts inherit cache state.
         for entry in WalkDir::new(&cache_dir).min_depth(3).max_depth(3) {
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_file() {
@@ -142,10 +139,7 @@ impl BlobStore {
                 lru.insert(hash, meta.len());
             }
         }
-        let http = reqwest::Client::builder()
-            .pool_max_idle_per_host(64)
-            .tcp_nodelay(true)
-            .build()?;
+        let http = build_http_client(64)?;
         Ok(Self {
             cache_dir,
             max_bytes,
@@ -176,7 +170,7 @@ impl BlobStore {
             return Ok(local_path);
         }
 
-        // Singleflight per blob hash so concurrent NFS reads don't stampede remote.
+        // Singleflight per blob/pack hash so concurrent NFS reads don't stampede remote.
         let lock = {
             let mut map = self.inflight.lock();
             map.entry(hash)
@@ -195,16 +189,31 @@ impl BlobStore {
         };
 
         let url = format!("{remote}/b/{}", hash.to_hex());
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?;
-        if !resp.status().is_success() {
-            bail!("GET {url} returned {}", resp.status());
+        let mut last_err = None;
+        let mut fetched = None;
+        for attempt in 0..3 {
+            match self.http.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(b) => {
+                        fetched = Some(b);
+                        break;
+                    }
+                    Err(e) => last_err = Some(anyhow::Error::from(e)),
+                },
+                Ok(resp) => {
+                    last_err = Some(anyhow::anyhow!("GET {url} returned {}", resp.status()));
+                }
+                Err(e) => {
+                    last_err = Some(anyhow::Error::from(e));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1))).await;
         }
-        let bytes = resp.bytes().await?;
+        let bytes = match fetched {
+            Some(b) => b,
+            None => return Err(last_err.unwrap()).with_context(|| format!("GET {url}")),
+        };
+
         let actual = blake3::hash(&bytes);
         if actual.as_bytes() != &hash.0 {
             bail!(
@@ -234,7 +243,6 @@ impl BlobStore {
                 .fetch_add(ev_size, Ordering::Relaxed);
         }
 
-        // Clean up inflight entry when no other waiters hold the Arc.
         {
             let mut map = self.inflight.lock();
             if let Some(arc) = map.get(&hash)
@@ -247,9 +255,23 @@ impl BlobStore {
         Ok(local_path)
     }
 
-    pub async fn read_range(&self, hash: BlobHash, offset: u64, count: u32) -> Result<Vec<u8>> {
-        let path = self.ensure_local(hash).await?;
-        tokio::task::spawn_blocking(move || read_file_range(&path, offset, count)).await?
+    /// Read `[file_offset .. file_offset + count]` from a file stored inside `blob_hash`
+    /// at `[blob_offset .. blob_offset + file_size]`.
+    pub async fn read_slice(
+        &self,
+        blob_hash: BlobHash,
+        blob_offset: u64,
+        file_size: u64,
+        file_offset: u64,
+        count: u32,
+    ) -> Result<Vec<u8>> {
+        if file_offset >= file_size {
+            return Ok(Vec::new());
+        }
+        let path = self.ensure_local(blob_hash).await?;
+        let to_read = (file_size - file_offset).min(count as u64) as usize;
+        let abs_offset = blob_offset + file_offset;
+        tokio::task::spawn_blocking(move || read_exact_slice(&path, abs_offset, to_read)).await?
     }
 
     pub async fn store_bytes(self: &Arc<Self>, bytes: Vec<u8>) -> Result<BlobHash> {
@@ -297,6 +319,47 @@ impl BlobStore {
         tokio::fs::rename(&tmp, path).await?;
         Ok(())
     }
+}
+
+pub fn build_http_client(pool_max_idle: usize) -> Result<reqwest::Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let (Ok(id), Ok(secret)) = (
+        std::env::var("CF_ACCESS_CLIENT_ID"),
+        std::env::var("CF_ACCESS_CLIENT_SECRET"),
+    ) {
+        headers.insert(
+            "CF-Access-Client-Id",
+            reqwest::header::HeaderValue::from_str(&id)?,
+        );
+        headers.insert(
+            "CF-Access-Client-Secret",
+            reqwest::header::HeaderValue::from_str(&secret)?,
+        );
+    }
+    if let Ok(jwt) = std::env::var("CF_ACCESS_TOKEN") {
+        headers.insert(
+            "cf-access-jwt-assertion",
+            reqwest::header::HeaderValue::from_str(&jwt)?,
+        );
+    }
+    if let Ok(token) = std::env::var("CLOUDCACHE_TOKEN") {
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))?,
+        );
+    }
+    Ok(reqwest::Client::builder()
+        .default_headers(headers)
+        .pool_max_idle_per_host(pool_max_idle)
+        .tcp_nodelay(true)
+        .build()?)
+}
+
+pub fn read_exact_slice(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact_at(&mut buf, offset)?;
+    Ok(buf)
 }
 
 pub fn read_file_range(path: &Path, offset: u64, count: u32) -> Result<Vec<u8>> {
