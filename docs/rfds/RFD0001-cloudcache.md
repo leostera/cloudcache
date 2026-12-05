@@ -39,13 +39,13 @@ Existing local package-manager stores (`pnpm` hardlink store, `cargo gc`) reduce
 
 CloudCache has two halves:
 
-1. **A tiny Cloudflare Worker + R2 bucket** (`packages/cloudcache`) deployed to your own Cloudflare account via `cf deploy`.
-2. **A native Rust CLI and background daemon** (`src/`) that manages per-machine configuration, packs and pushes trees, mounts them lazily via NFSv3/FUSE, and exposes optional `pnpm`/`bun`/`cargo` PATH shims.
+1. **A tiny Cloudflare Worker + R2 bucket** (`packages/cloudcache-cli`) deployed to your own Cloudflare account via `cf deploy`.
+2. **A native Rust CLI and background daemon** (`crates/cloudcache/src/` + `crates/cloudcache-core/`) that manages per-machine configuration, packs and pushes trees, mounts them lazily via NFSv3/FUSE, and exposes optional `pnpm`/`bun`/`cargo` PATH shims.
 
 ### Operator flow: deploy your own backend
 
 ```sh
-npx cloudcache create my-cache --domain cloudcache.example.com
+npx cloudcache-cli create my-cache --domain cloudcache.example.com
 cd my-cache
 bun install
 bun run deploy
@@ -57,7 +57,7 @@ cf workers secrets update CLOUDCACHE_TOKEN --worker my-cache --type secret_text 
 For an internal team deployment protected by Cloudflare Access, pass `--auth access`:
 
 ```sh
-npx cloudcache create team-cache --domain cloudcache.internal.example.com --auth access
+npx cloudcache-cli create team-cache --domain cloudcache.internal.example.com --auth access
 ```
 
 ### Developer flow: configure once, install transparently
@@ -104,7 +104,7 @@ flowchart LR
 
 ## Reference-level explanation
 
-### Package-aligned packing & zstd compression (`src/manifest.rs`)
+### Package-aligned packing & zstd compression (`crates/cloudcache/src/manifest.rs`)
 
 Storing every file in `node_modules` as an individual R2 object creates severe fanout (~194,000 `HEAD`/`PUT`/`GET` operations on a large monorepo). CloudCache solves this with deterministic **package-aligned packs** in binary format `CCFS0003`:
 
@@ -114,7 +114,7 @@ Storing every file in `node_modules` as an individual R2 object creates severe f
 - **Wire compression (`BlobEncoding`):** Every pack and standalone blob `>= 256` bytes is zstd-compressed (level 3) when compression saves `>= 8%`. The content address `blob_hash` is always `blake3(wire_bytes)`—the exact bytes stored in R2—so the Worker verifies integrity without decompressing.
 - **Manifest compression:** The `CCFS0003` binary manifest itself is zstd-compressed on disk and over the wire.
 
-### Worker HTTP API & fail-closed auth (`packages/cloudcache/src/server/index.ts`)
+### Worker HTTP API & fail-closed auth (`packages/cloudcache-cli/src/server/index.ts`)
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
@@ -132,14 +132,14 @@ Authentication fails closed:
 - Else if `AUTH_MODE="none"` (local testing only), requests are allowed.
 - Otherwise every `/api/*` data route returns **`503`** so a misconfigured deployment never exposes R2.
 
-### Local LRU, singleflight, and active-read pinning (`src/blob_store.rs`)
+### Local LRU, singleflight, and active-read pinning (`crates/cloudcache/src/blob_store.rs`, `crates/cloudcache-core/`)
 
 - **Singleflight:** Concurrent VFS reads targeting the same cold pack hash share one in-flight HTTPS `GET`.
 - **Integrity before decode:** On remote fetch, the client verifies `blake3(wire_bytes) == hash` *before* passing bytes to the zstd decoder.
 - **Decompressed local residency:** Packs are decompressed once on fetch and written atomically (temp file + `rename`) into `cache_dir/blobs/aa/bb/<hash>`, making every subsequent `read_slice(offset, len)` an O(1) `pread`.
 - **Active-read pinning & durability gate:** `read_slice` holds an RAII pin refcount in `LruState` so eviction can never unlink a blob while a read is in flight. Locally written blobs cannot be evicted until confirmed uploaded to R2.
 
-### Cross-platform VFS & background daemon (`src/mount.rs`, `src/vfs.rs`, `src/fuse_vfs.rs`, `src/daemon.rs`)
+### Cross-platform VFS & background daemon (`crates/cloudcache/src/mount.rs`, `vfs.rs`, `fuse_vfs.rs`, `daemon.rs`)
 
 - **macOS:** Rootless loopback NFSv3 (`nfsserve` bound on `127.0.0.1:0` + `/sbin/mount_nfs -o locallocks,vers=3,tcp,port=...,mountport=...`). Writes copy-on-write into a per-mount dirty directory without mutating shared packs.
 - **Linux:** Rootless FUSE (`fuser` over `/dev/fuse` with `AutoUnmount`), falling back to loopback NFSv3 if `/dev/fuse` is unavailable.

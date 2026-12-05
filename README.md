@@ -62,7 +62,7 @@ Measured against a live Cloudflare Worker + R2 bucket (WEUR) from an Apple Silic
 - **Loom (`crates/cloudcache-core/`):** Exhaustive thread & future interleaving checks with Loom-instrumented `tokio::sync` (`RUSTFLAGS="--cfg loom" cargo test -p cloudcache-core --lib`).
 - **Runtime conformance (`tests/`):** End-to-end `vitest-spock` suite running the real Worker in Miniflare (real R2) and the real Rust binary over real OS mounts.
 
-See [RFD 0001](docs/rfds/RFD0001-cloudcache.md) for the full architecture, wire format (`CCFS0003`), and tradeoffs.
+See [docs/setup.md](docs/setup.md) for the full onboarding guide (also served at `https://cloudcache.leostera.dev/llms.txt`) and [RFD 0001](docs/rfds/RFD0001-cloudcache.md) for the architecture, wire format (`CCFS0003`), and tradeoffs.
 
 ## License
 

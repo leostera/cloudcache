@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
-import { cloudcache, createInstance, main, workerNameFor } from "../packages/cloudcache/dist/index.js";
+import { cloudcache, createInstance, main, workerNameFor } from "../packages/cloudcache-cli/dist/index.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 

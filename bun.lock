@@ -19,7 +19,7 @@
         "vitest-spock": "^0.12.0",
       },
     },
-    "packages/cloudcache": {
+    "packages/cloudcache-cli": {
       "name": "cloudcache-cli",
       "version": "0.1.0",
       "bin": {
@@ -336,7 +336,7 @@
 
     "chai": ["chai@6.3.0", "", {}, "sha512-XWAtwJ6OHO+tj0EKCs0Y2UamnyOxseZWltU4x2U2wh8g4AigdjwvtUjvLP2tqkA/avxHEtzxNaqGq/YGNwckKg=="],
 
-    "cloudcache-cli": ["cloudcache-cli@workspace:packages/cloudcache"],
+    "cloudcache-cli": ["cloudcache-cli@workspace:packages/cloudcache-cli"],
 
     "convert-source-map": ["convert-source-map@2.0.0", "", {}, "sha512-Kvp459HrV2FEJ1CAsi1Ku+MY3kasH19TFykTz2xWmMeq6bk2NU3XXvfJ+Q61m0xktWwt+1HSYf3JZsTms3aRJg=="],
 

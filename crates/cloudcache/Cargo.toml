@@ -1,0 +1,33 @@
+[package]
+name = "cloudcache"
+description = "Content-addressed lazy dependency & build cache over NFSv3/FUSE backed by Cloudflare R2"
+readme = "README.md"
+keywords = ["cache", "cloudflare", "r2", "vfs", "build"]
+categories = ["command-line-utilities", "development-tools", "filesystem"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+clap.workspace = true
+cloudcache-core = { version = "0.1.0", path = "../cloudcache-core" }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+nfsserve.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+walkdir.workspace = true
+zstd.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser.workspace = true

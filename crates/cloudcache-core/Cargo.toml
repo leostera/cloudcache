@@ -1,23 +1,23 @@
 [package]
 name = "cloudcache-core"
-version = "0.1.0"
-edition = "2024"
 description = "I/O-free concurrency core (LRU pinning, async singleflight, BLAKE3 hashes) for cloudcache"
-license = "MIT"
-repository = "https://github.com/leostera/cloudcache"
-homepage = "https://cloudcache.leostera.dev"
 keywords = ["cache", "lru", "singleflight", "loom"]
 categories = ["caching", "concurrency"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
-anyhow = "1"
+anyhow.workspace = true
 tokio = { version = "1", features = ["sync"] }
 
 [target.'cfg(not(loom))'.dependencies]
-parking_lot = "0.12"
+parking_lot.workspace = true
 
 [target.'cfg(loom)'.dependencies]
-loom = { version = "0.7", features = ["futures"] }
+loom.workspace = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

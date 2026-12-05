@@ -13,7 +13,7 @@ const TEST_TOKEN = "cc_daemon_test_token";
 async function startWorker(dir: string): Promise<{ mf: Miniflare; apiUrl: string }> {
   const outFile = join(dir, "worker.mjs");
   await build({
-    entryPoints: [resolve(ROOT, "packages/cloudcache/src/server/index.ts")],
+    entryPoints: [resolve(ROOT, "packages/cloudcache-cli/src/server/index.ts")],
     outfile: outFile,
     bundle: true,
     format: "esm",
