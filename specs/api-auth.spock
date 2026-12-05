@@ -3,7 +3,8 @@
 // A public CloudCache Worker serves its landing page on `/` and its R2-backed cache API under
 // `/api/*`. Every `/api/*` data endpoint requires valid authorization:
 //   - Bearer token mode (`CLOUDCACHE_TOKEN` set): requires matching `Authorization: Bearer <token>`.
-//   - Access mode (`AUTH_MODE = "access"`): requires Cloudflare Access identity header.
+//   - Access mode (`AUTH_MODE = "access"`): requires a Cloudflare Access JWT that verifies against
+//     the team's keys, audience, issuer and validity window (tests/access.test.ts).
 //   - Misconfigured (neither set): MUST fail closed (503), never exposing R2.
 //
 // Properties verified:

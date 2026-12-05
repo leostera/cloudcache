@@ -57,7 +57,8 @@ cf workers secrets update CLOUDCACHE_TOKEN --worker my-cache --type secret_text 
 For an internal team deployment protected by Cloudflare Access, pass `--auth access`:
 
 ```sh
-npx cloudcache-cli create team-cache --domain cloudcache.internal.example.com --auth access
+npx cloudcache-cli create team-cache --domain cloudcache.internal.example.com --auth access \
+  --access-team <team>.cloudflareaccess.com --access-aud <AUD tag>
 ```
 
 ### Developer flow: configure once, install transparently
@@ -128,7 +129,7 @@ Storing every file in `node_modules` as an individual R2 object creates severe f
 
 Authentication fails closed:
 - If `CLOUDCACHE_TOKEN` is set, `/api/*` (except `/api/health`) requires `Authorization: Bearer <token>` checked via constant-time SHA-256 digest comparison (`401` otherwise).
-- Else if `AUTH_MODE="access"`, `/api/*` requires a Cloudflare Access identity header (`cf-access-jwt-assertion` or `cf-access-authenticated-user-email`, `401` otherwise).
+- Else if `AUTH_MODE="access"`, every route except `/api/health` requires a valid Cloudflare Access JWT in `cf-access-jwt-assertion`: RS256-signed by a key from `https://<ACCESS_TEAM_DOMAIN>/cdn-cgi/access/certs`, with `aud` containing `ACCESS_AUD`, `iss` equal to the team domain, and within `nbf`/`exp` (60 s skew). Anything else is `401`; Access mode without both settings is `503`.
 - Else if `AUTH_MODE="none"` (local testing only), requests are allowed.
 - Otherwise every `/api/*` data route returns **`503`** so a misconfigured deployment never exposes R2.
 

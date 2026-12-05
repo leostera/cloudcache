@@ -42,7 +42,7 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run pkg:build
-          bunx vitest run tests/daemon-and-shims.test.ts tests/uv-recipe.test.ts tests/ledger.test.ts
+          bunx vitest run
 
   js-and-spock:
     name: TypeScript, Spock, Z3 & Conformance

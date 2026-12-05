@@ -50,13 +50,20 @@ cf workers secrets update CLOUDCACHE_TOKEN --worker my-cache --type secret_text 
 ### Team / internal instance behind Cloudflare Access
 
 ```sh
-npx cloudcache-cli create team-cache --domain cache.internal.example.com --auth access
+First create a self-hosted Cloudflare Access application for the domain, allowing your team, plus
+a service token for CI and Bazel. Note your team domain (`<team>.cloudflareaccess.com`) and the
+application's **Application Audience (AUD) tag** from its Overview tab. Then:
+
+```sh
+npx cloudcache-cli create team-cache --domain cache.internal.example.com --auth access \
+  --access-team <team>.cloudflareaccess.com --access-aud <AUD tag>
 cd team-cache
 bun install
 bun run deploy
 ```
 
-Attach a Cloudflare Access application to the domain allowing your team.
+The Worker verifies the Access token on every request, so it stays closed even if someone reaches
+it without going through Access. Without the two Access values the config refuses to deploy.
 
 ## 2. Install the CLI
 

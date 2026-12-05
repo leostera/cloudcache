@@ -7,6 +7,7 @@
  */
 
 import type { WorkerConfig } from "cf/config";
+import { AUD_TAG, TEAM_DOMAIN } from "./server/access.js";
 import { COMPATIBILITY_DATE } from "./version.js";
 
 export { COMPATIBILITY_DATE } from "./version.js";
@@ -16,7 +17,7 @@ type Entrypoint = NonNullable<WorkerConfig["entrypoint"]>;
 /**
  * How `/api/*` endpoints authenticate callers:
  * - `"token"` (default): Bearer token set via `cf workers secrets update CLOUDCACHE_TOKEN`.
- * - `"access"`: Cloudflare Access identity header (`cf-access-jwt-assertion`).
+ * - `"access"`: Cloudflare Access; the Worker verifies the Access JWT on every request.
  */
 export type CloudCacheAuth = "token" | "access";
 
@@ -31,18 +32,28 @@ export type CloudCacheOptions<E extends Entrypoint = Entrypoint> = Readonly<{
   /** R2 bucket name holding content-addressed packs and manifests. Defaults to `<name>-blobs`. */
   bucket?: string;
   /**
-   * Custom domain on one of your Cloudflare zones (e.g. `"cloudcache.example.com"`).
-   * When set, `workersDev` defaults to `false`; when omitted, `workersDev` defaults to `true`.
+   * Custom domain on one of your Cloudflare zones (e.g. `"cloudcache.example.com"`). Required
+   * unless `workersDev` is explicitly `true`.
    */
   domain?: string;
-  /** Override whether `*.workers.dev` is enabled. */
+  /**
+   * Serve on `<name>.<subdomain>.workers.dev`. Off by default: the public workers.dev URL bypasses
+   * anything you put in front of your domain, such as Cloudflare Access or WAF rules.
+   */
   workersDev?: boolean;
   /**
-   * Authentication mode for `/api/*`:
+   * Authentication for every route except `/api/health`:
    * - `"token"` (default): binds `CLOUDCACHE_TOKEN` secret (set via `cf workers secrets update`).
-   * - `"access"`: sets `AUTH_MODE = "access"` for deployments protected by Cloudflare Access.
+   * - `"access"`: requires `access`; the Worker verifies each request's Cloudflare Access JWT.
    */
   auth?: CloudCacheAuth;
+  /** Required with `auth: "access"`: which Access application's tokens to accept. */
+  access?: Readonly<{
+    /** Zero Trust team domain, e.g. `"example.cloudflareaccess.com"`. */
+    teamDomain: string;
+    /** The Access application's Application Audience (AUD) tag (Overview tab in Zero Trust). */
+    aud: string;
+  }>;
   /** Days a tree or Bazel action may go unused before collection expires it. Defaults to 30. */
   retentionDays?: number;
   /** Optional storage budget: least recently used roots expire first while the bucket exceeds it. */
@@ -72,6 +83,8 @@ export type InstanceWorker<E extends Entrypoint = Entrypoint> = {
     LEDGER: DurableObjectBinding;
     CLOUDCACHE_TOKEN?: SecretBinding;
     AUTH_MODE?: TextBinding;
+    ACCESS_TEAM_DOMAIN?: TextBinding;
+    ACCESS_AUD?: TextBinding;
     RETENTION_DAYS?: TextBinding;
     MAX_STORAGE_GB?: TextBinding;
   };
@@ -99,9 +112,27 @@ export function cloudcache<E extends Entrypoint>(options: CloudCacheOptions<E>):
       `cloudcache: domain ${JSON.stringify(options.domain)} must be a hostname such as cloudcache.example.com`,
     );
   }
+  const workersDev = options.workersDev ?? false;
+  if (options.domain === undefined && !workersDev) {
+    throw new RangeError(
+      "cloudcache: set domain (a hostname on one of your zones), or set workersDev: true to serve on the public workers.dev URL",
+    );
+  }
   const auth: CloudCacheAuth = options.auth ?? "token";
   if (auth !== "token" && auth !== "access") {
     throw new RangeError(`cloudcache: auth must be "token" or "access", got ${JSON.stringify(auth)}`);
+  }
+  if (auth === "access") {
+    if (options.access === undefined || !TEAM_DOMAIN.test(options.access.teamDomain)) {
+      throw new RangeError(
+        `cloudcache: auth "access" needs access.teamDomain, your Zero Trust team domain such as example.cloudflareaccess.com${options.access === undefined ? "" : `, got ${JSON.stringify(options.access.teamDomain)}`}`,
+      );
+    }
+    if (!AUD_TAG.test(options.access.aud)) {
+      throw new RangeError(
+        `cloudcache: access.aud must be the Access application's 64-character AUD tag, got ${JSON.stringify(options.access.aud)}`,
+      );
+    }
   }
 
   if (options.retentionDays !== undefined && !(Number.isFinite(options.retentionDays) && options.retentionDays >= 0)) {
@@ -124,15 +155,17 @@ export function cloudcache<E extends Entrypoint>(options: CloudCacheOptions<E>):
   }
   if (auth === "token") {
     env.CLOUDCACHE_TOKEN = { type: "secret" };
-  } else {
+  } else if (options.access !== undefined) {
     env.AUTH_MODE = { type: "text", value: "access" };
+    env.ACCESS_TEAM_DOMAIN = { type: "text", value: options.access.teamDomain };
+    env.ACCESS_AUD = { type: "text", value: options.access.aud };
   }
 
   return {
     name,
     entrypoint,
     compatibilityDate: options.compatibilityDate ?? COMPATIBILITY_DATE,
-    workersDev: options.workersDev ?? options.domain === undefined,
+    workersDev,
     previewUrls: false,
     ...(options.domain === undefined ? {} : { domains: [options.domain] }),
     observability: options.observability ?? { enabled: true },

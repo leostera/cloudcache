@@ -4,6 +4,7 @@
 import { blake3 } from "@noble/hashes/blake3.js";
 import { Hono, type Context } from "hono";
 import { renderDashboardPage, uiAsset } from "../ui/page.js";
+import { accessConfig, verifyAccessJwt } from "./access.js";
 import { type BlobRef, type CloudCacheLedger, type LedgerEnv, type RootKind, blobKey, rootKey, stagingKey } from "./ledger.js";
 import { ManifestDecodeError, manifestBlobRefs, toHex } from "./manifest.js";
 import { ProtoDecodeError, actionResultRefs, treeFileRefs, type Digest } from "./reapi.js";
@@ -25,11 +26,16 @@ export interface CloudCacheEnv extends LedgerEnv {
   CLOUDCACHE_TOKEN?: string;
   /**
    * Explicit auth mode when CLOUDCACHE_TOKEN is not set:
-   * - "access": behind Cloudflare Access (requires a Cloudflare Access identity header)
+   * - "access": behind Cloudflare Access; every request must carry a valid Access JWT for
+   *   ACCESS_AUD issued by ACCESS_TEAM_DOMAIN
    * - "none": local dev / Miniflare testing only
    * If neither is set, every route except /api/health fails closed (503).
    */
   AUTH_MODE?: string;
+  /** Access mode: the Zero Trust team domain, e.g. `example.cloudflareaccess.com`. */
+  ACCESS_TEAM_DOMAIN?: string;
+  /** Access mode: the Access application's Application Audience (AUD) tag. */
+  ACCESS_AUD?: string;
   /** Display name for the dashboard; defaults to the request's hostname. */
   INSTANCE_NAME?: string;
 }
@@ -82,9 +88,13 @@ async function authorize(request: Request, env: CloudCacheEnv, challenge: Challe
     });
   }
   if (env.AUTH_MODE === "access") {
-    const identity =
-      request.headers.get("cf-access-jwt-assertion") || request.headers.get("cf-access-authenticated-user-email");
-    return identity ? null : new Response("unauthorized: missing Cloudflare Access identity", { status: 401 });
+    const config = accessConfig(env);
+    if (config === null) {
+      return new Response("misconfigured: AUTH_MODE=access needs ACCESS_TEAM_DOMAIN and ACCESS_AUD", { status: 503 });
+    }
+    const token = request.headers.get("cf-access-jwt-assertion");
+    if (token !== null && (await verifyAccessJwt(token, config)) !== null) return null;
+    return new Response("unauthorized: no valid Cloudflare Access token", { status: 401 });
   }
   if (env.AUTH_MODE === "none") return null;
   return new Response("misconfigured: set CLOUDCACHE_TOKEN secret or AUTH_MODE=access", { status: 503 });

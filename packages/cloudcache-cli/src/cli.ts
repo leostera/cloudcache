@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import type { CloudCacheAuth } from "./cloudflare.js";
+import { AUD_TAG, TEAM_DOMAIN } from "./server/access.js";
 
 /** Tooling versions this release is tested with. */
 const TOOLING = {
@@ -15,20 +16,32 @@ const TOOLING = {
 const WORKER_NAME = /^[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?$/; // leaves room for "-blobs"
 const HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
 
+/** Where the instance is served: a custom domain, or (explicitly) the public workers.dev URL. */
+export type Hosting = Readonly<{ domain: string }> | Readonly<{ workersDev: true }>;
+
+/** The Access application to accept tokens from; unknown values are scaffolded as placeholders. */
+export type AccessApp = Readonly<{ teamDomain?: string; aud?: string }>;
+
 export type CreateOptions = Readonly<{
   directory: string;
   name?: string;
-  domain?: string;
+  hosting: Hosting;
   auth?: CloudCacheAuth;
+  access?: AccessApp;
 }>;
 
 export type Created = Readonly<{
   directory: string;
   name: string;
   auth: CloudCacheAuth;
-  domain?: string;
+  hosting: Hosting;
+  /** True when the Access team domain or AUD tag still has to be filled in. */
+  accessPending: boolean;
   files: readonly string[];
 }>;
+
+const TEAM_PLACEHOLDER = "<team>.cloudflareaccess.com";
+const AUD_PLACEHOLDER = "<Access application AUD tag>";
 
 export function packageVersion(): string {
   const raw: unknown = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
@@ -52,19 +65,29 @@ export function createInstance(options: CreateOptions): Created {
       `${JSON.stringify(name)} is not a usable Worker name: use 1 to 57 lowercase letters, digits and hyphens (--name)`,
     );
   }
-  if (options.domain !== undefined && !HOSTNAME.test(options.domain)) {
+  if ("domain" in options.hosting && !HOSTNAME.test(options.hosting.domain)) {
     throw new RangeError(
-      `${JSON.stringify(options.domain)} is not a valid hostname (e.g. cloudcache.example.com)`,
+      `${JSON.stringify(options.hosting.domain)} is not a valid hostname (e.g. cloudcache.example.com)`,
     );
   }
   if (auth !== "token" && auth !== "access") {
     throw new RangeError(`--auth must be "token" or "access", got ${JSON.stringify(auth)}`);
   }
+  const access = options.access ?? {};
+  if (auth !== "access" && (access.teamDomain !== undefined || access.aud !== undefined)) {
+    throw new RangeError("--access-team and --access-aud only apply with --auth access");
+  }
+  if (access.teamDomain !== undefined && !TEAM_DOMAIN.test(access.teamDomain)) {
+    throw new RangeError(`--access-team must be your Zero Trust team domain, e.g. example.cloudflareaccess.com`);
+  }
+  if (access.aud !== undefined && !AUD_TAG.test(access.aud)) {
+    throw new RangeError(`--access-aud must be the Access application's 64-character AUD tag`);
+  }
   if (existsSync(directory) && (!statSync(directory).isDirectory() || readdirSync(directory).length > 0)) {
     throw new RangeError(`${directory} already exists and is not an empty directory`);
   }
 
-  const files = templates({ name, version: packageVersion(), auth, ...(options.domain === undefined ? {} : { domain: options.domain }) });
+  const files = templates({ name, version: packageVersion(), auth, hosting: options.hosting, access });
   mkdirSync(directory, { recursive: true });
   for (const [file, contents] of Object.entries(files)) {
     writeFileSync(join(directory, file), contents);
@@ -73,7 +96,8 @@ export function createInstance(options: CreateOptions): Created {
     directory,
     name,
     auth,
-    ...(options.domain === undefined ? {} : { domain: options.domain }),
+    hosting: options.hosting,
+    accessPending: auth === "access" && (access.teamDomain === undefined || access.aud === undefined),
     files: Object.keys(files),
   };
 }
@@ -82,12 +106,17 @@ export function templates(input: Readonly<{
   name: string;
   version: string;
   auth: CloudCacheAuth;
-  domain?: string;
+  hosting: Hosting;
+  access?: AccessApp;
 }>): Readonly<Record<string, string>> {
-  const { name, version, auth, domain } = input;
-  const domainLine = domain === undefined
-    ? `    // Optional custom domain on one of your Cloudflare zones (defaults to workers.dev when omitted):\n    // domain: "cloudcache.example.com",`
+  const { name, version, auth, hosting } = input;
+  const domain = "domain" in hosting ? hosting.domain : undefined;
+  const hostingLines = domain === undefined
+    ? `    // Served on the public workers.dev URL. Prefer a custom domain: set \`domain\` and remove this.\n    workersDev: true,`
     : `    domain: ${JSON.stringify(domain)},`;
+  const accessLines = auth === "access"
+    ? `\n    // The Access application in front of this Worker. The Worker verifies its JWT on every request.\n    access: {\n      teamDomain: ${JSON.stringify(input.access?.teamDomain ?? TEAM_PLACEHOLDER)},\n      aud: ${JSON.stringify(input.access?.aud ?? AUD_PLACEHOLDER)},\n    },`
+    : "";
   const remoteBase = domain === undefined ? `https://${name}.<your-subdomain>.workers.dev` : `https://${domain}`;
   const authSteps = auth === "token"
     ? `### 1. Set your API token secret
@@ -108,8 +137,11 @@ cloudcache config set \\
 \`\`\``
     : `### 1. Protect the hostname with Cloudflare Access
 
-Attach a Cloudflare Access application to \`${domain ?? `${name}.<your-subdomain>.workers.dev`}\`
-allowing your team. The Worker rejects any \`/api/*\` request without a Cloudflare Access identity header.
+Create a self-hosted Cloudflare Access application for \`${domain ?? `${name}.<your-subdomain>.workers.dev`}\`
+allowing your team (and a service token for CI and Bazel). Copy its Application Audience (AUD) tag
+and your team domain into \`access\` in \`cloudflare.config.ts\`, then deploy. The Worker verifies
+the Access token on every request and refuses anything else, so it stays closed even if reached
+another way.
 
 ### 2. Point this machine at your CloudCache instance
 
@@ -153,11 +185,11 @@ export default defineConfig({
     // Worker name and default R2 bucket (\`${name}-blobs\`). Never change once there is data.
     name: ${JSON.stringify(name)},
     entrypoint,
-${domainLine}
-    // Authentication for /api/*:
+${hostingLines}
+    // Authentication for every route except /api/health:
     // - "token":  Bearer token via \`cf workers secrets update\` (CLOUDCACHE_TOKEN)
-    // - "access": Cloudflare Access identity header (for team/internal deployments)
-    auth: ${JSON.stringify(auth)},
+    // - "access": Cloudflare Access, with the Access JWT verified by the Worker
+    auth: ${JSON.stringify(auth)},${accessLines}
     // Trees and Bazel actions unused for this many days are collected (default 30).
     // retentionDays: 30,
     // Optional storage budget: least recently used trees are collected first when exceeded.
@@ -229,10 +261,17 @@ bun run deploy
   };
 }
 
-const USAGE = `Usage: cloudcache-cli create <directory> [--name <worker-name>] [--domain <hostname>] [--auth token|access]
+const USAGE = `Usage: cloudcache-cli create <directory> (--domain <hostname> | --workers-dev) [options]
 
 Creates a small project that deploys a CloudCache Worker + R2 bucket to your Cloudflare account
-using the \`cf\` CLI. The Worker name defaults to the directory name.`;
+using the \`cf\` CLI.
+
+  --domain <hostname>        Serve on a custom domain on one of your zones (recommended)
+  --workers-dev              Serve on the public workers.dev URL instead
+  --name <worker-name>       Worker name (defaults to the directory name)
+  --auth token|access        Bearer token (default) or Cloudflare Access
+  --access-team <domain>     With --auth access: your team domain, e.g. example.cloudflareaccess.com
+  --access-aud <tag>         With --auth access: the Access application's AUD tag`;
 
 export function main(argv: readonly string[], userAgent = process.env["npm_config_user_agent"] ?? ""): number {
   const [command, ...rest] = argv;
@@ -253,6 +292,9 @@ export function main(argv: readonly string[], userAgent = process.env["npm_confi
   let name: string | undefined;
   let domain: string | undefined;
   let auth: CloudCacheAuth | undefined;
+  let workersDev = false;
+  let teamDomain: string | undefined;
+  let aud: string | undefined;
 
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
@@ -263,6 +305,11 @@ export function main(argv: readonly string[], userAgent = process.env["npm_confi
     else if (arg.startsWith("--domain=")) domain = arg.slice("--domain=".length);
     else if (arg === "--auth") auth = rest[++i] as CloudCacheAuth;
     else if (arg.startsWith("--auth=")) auth = arg.slice("--auth=".length) as CloudCacheAuth;
+    else if (arg === "--workers-dev") workersDev = true;
+    else if (arg === "--access-team") teamDomain = rest[++i];
+    else if (arg.startsWith("--access-team=")) teamDomain = arg.slice("--access-team=".length);
+    else if (arg === "--access-aud") aud = rest[++i];
+    else if (arg.startsWith("--access-aud=")) aud = arg.slice("--access-aud=".length);
     else if (!arg.startsWith("-") && directory === undefined) directory = arg;
     else {
       console.error(`Unexpected argument ${JSON.stringify(arg)}.\n\n${USAGE}`);
@@ -273,14 +320,21 @@ export function main(argv: readonly string[], userAgent = process.env["npm_confi
     console.error(USAGE);
     return 2;
   }
+  if ((domain === undefined) === !workersDev) {
+    console.error(`cloudcache: pass exactly one of --domain <hostname> or --workers-dev.\n\n${USAGE}`);
+    return 2;
+  }
 
   let created: Created;
   try {
     created = createInstance({
       directory,
       ...(name === undefined ? {} : { name }),
-      ...(domain === undefined ? {} : { domain }),
+      hosting: domain === undefined ? { workersDev: true } : { domain },
       ...(auth === undefined ? {} : { auth }),
+      ...(teamDomain === undefined && aud === undefined
+        ? {}
+        : { access: { ...(teamDomain === undefined ? {} : { teamDomain }), ...(aud === undefined ? {} : { aud }) } }),
     });
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
@@ -298,14 +352,15 @@ export function main(argv: readonly string[], userAgent = process.env["npm_confi
   const where = relative(process.cwd(), created.directory) || ".";
   const nextAuth = created.auth === "token"
     ? `  cf workers secrets update CLOUDCACHE_TOKEN --worker ${created.name} --type secret_text --text "$(openssl rand -hex 32)"`
-    : `  # Attach a Cloudflare Access app to your domain, then run \`cloudcache config set --access-app ...\``;
+    : created.accessPending
+      ? `  # Before deploying: fill in access.teamDomain and access.aud in cloudflare.config.ts`
+      : `  # Then point machines at it with \`cloudcache config set --access-app ...\``;
 
   process.stdout.write(`Created ${where}: the CloudCache instance "${created.name}" (auth: ${created.auth}).
 
   cd ${where}
   ${run} install
-  ${run} run deploy
-${nextAuth}
+${created.accessPending ? `${nextAuth}\n  ${run} run deploy` : `  ${run} run deploy\n${nextAuth}`}
 
 See ${where}/README.md for machine setup with \`cloudcache config set\`.\n`);
   return 0;

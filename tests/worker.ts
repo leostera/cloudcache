@@ -12,6 +12,8 @@ export type WorkerOptions = {
   authMode?: string;
   retentionDays?: number;
   maxStorageGb?: number;
+  /** Access mode with real JWT verification; the issuer's certs are served to the Worker. */
+  access?: { teamDomain: string; aud: string; jwks: object };
   /** Enables /api/admin/clock and shrinks the grace window to `graceMs`. */
   testClock?: { graceMs: number };
 };
@@ -42,6 +44,11 @@ export async function startWorker(workDir: string, opts: WorkerOptions): Promise
   };
   if (opts.token !== undefined) env.CLOUDCACHE_TOKEN = text(opts.token);
   if (opts.authMode !== undefined) env.AUTH_MODE = text(opts.authMode);
+  if (opts.access !== undefined) {
+    env.AUTH_MODE = text("access");
+    env.ACCESS_TEAM_DOMAIN = text(opts.access.teamDomain);
+    env.ACCESS_AUD = text(opts.access.aud);
+  }
   if (opts.retentionDays !== undefined) env.RETENTION_DAYS = text(String(opts.retentionDays));
   if (opts.maxStorageGb !== undefined) env.MAX_STORAGE_GB = text(String(opts.maxStorageGb));
   if (opts.testClock !== undefined) {
@@ -62,9 +69,18 @@ export async function startWorker(workDir: string, opts: WorkerOptions): Promise
           exports: { CloudCacheLedger: { type: "durable-object", storage: "sqlite" } },
           env: env as never,
         },
+        ...(opts.access === undefined ? {} : { dev: { outboundService: { type: "fetcher", handler: accessCerts(opts.access) } } }),
       },
     ],
   });
   const origin = (await mf.ready).toString().replace(/\/$/, "");
   return { mf, origin, apiUrl: `${origin}/api` };
+}
+
+/** Answers the Worker's outbound fetches with the Access team's certs, and 404 for anything else. */
+function accessCerts(access: { teamDomain: string; jwks: object }) {
+  return (request: Request) =>
+    request.url === `https://${access.teamDomain}/cdn-cgi/access/certs`
+      ? Response.json(access.jwks)
+      : new Response("unexpected outbound fetch", { status: 404 });
 }

@@ -21,7 +21,8 @@ cf workers secrets update CLOUDCACHE_TOKEN --worker my-cache --type secret_text 
 For an internal team cache behind Cloudflare Access, pass `--auth access`:
 
 ```sh
-npx cloudcache-cli create team-cache --domain cloudcache.internal.example.com --auth access
+npx cloudcache-cli create team-cache --domain cloudcache.internal.example.com --auth access \
+  --access-team <team>.cloudflareaccess.com --access-aud <AUD tag>
 ```
 
 ### 2. Install the CLI & point your machine at your backend

@@ -15,6 +15,7 @@ import type { Miniflare } from "miniflare";
 import { describe, expect, test } from "vitest";
 import { createTrace } from "vitest-spock";
 import { findSpockBinary } from "vitest-spock/node";
+import { accessIssuer } from "./access-issuer.js";
 import { startWorker } from "./worker.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -618,19 +619,15 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       await cfgd.mf.dispose();
     }
 
-    // 3. Cloudflare Access mode (`AUTH_MODE = "access"`): rejects missing identity header (401), accepts Access JWT.
-    const acc = await startWorkerMiniflare(dir, { authMode: "access" });
+    // 3. Cloudflare Access mode: rejects a missing or forged Access token (401), accepts a signed one.
+    const issuer = accessIssuer();
+    const acc = await startWorker(dir, { access: issuer });
     try {
       expect((await fetch(`${acc.apiUrl}/b/${hash}`, { method: "PUT", body })).status).toBe(401);
-      expect(
-        (
-          await fetch(`${acc.apiUrl}/b/${hash}`, {
-            method: "PUT",
-            headers: { "cf-access-jwt-assertion": "eyJ.mock.jwt" },
-            body,
-          })
-        ).status,
-      ).toBe(200);
+      const put = (token: string) =>
+        fetch(`${acc.apiUrl}/b/${hash}`, { method: "PUT", headers: { "cf-access-jwt-assertion": token }, body });
+      expect((await put("eyJ.mock.jwt")).status).toBe(401);
+      expect((await put(issuer.token())).status).toBe(200);
     } finally {
       await acc.mf.dispose();
       await rm(dir, { recursive: true, force: true });

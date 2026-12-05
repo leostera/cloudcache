@@ -9,7 +9,7 @@ export default defineConfig({
     name: "cloudcache",
     entrypoint,
     compatibilityDate: "2026-10-13",
-    workersDev: true,
+    workersDev: false,
     previewUrls: false,
     observability: { enabled: true },
     exports: {
