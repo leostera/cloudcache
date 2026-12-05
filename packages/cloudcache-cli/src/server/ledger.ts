@@ -159,6 +159,15 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     this.policy = parsePolicy(env);
     void ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(SCHEMA);
+      if (this.meta("created_at") === null) {
+        this.setMeta("created_at", String(Date.now()));
+        // A new instance on an empty bucket has nothing to index.
+        const [blobs, trees] = await Promise.all([
+          this.env.BUCKET.list({ prefix: "b/", limit: 1 }),
+          this.env.BUCKET.list({ prefix: "m/", limit: 1 }),
+        ]);
+        if (blobs.objects.length === 0 && trees.objects.length === 0) this.setMeta("complete", "1");
+      }
       if ((await this.ctx.storage.getAlarm()) === null) {
         await this.ctx.storage.setAlarm(Date.now() + 1000);
       }
@@ -361,8 +370,10 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
   async use(kind: RootKind, name: string): Promise<boolean> {
     let live = this.rootExists(kind, name);
     if (!live && kind === "tree" && !this.isComplete()) {
-      // While indexing, a pre-existing manifest is live if it is in R2; indexing records its refs.
-      live = (await this.env.BUCKET.head(rootKey(kind, name))) !== null;
+      // While indexing, a manifest uploaded before the ledger existed is live if it is in R2;
+      // indexing records its refs. Anything newer went through `publish`.
+      const head = await this.env.BUCKET.head(rootKey(kind, name));
+      live = head !== null && (head.uploaded?.getTime() ?? 0) < Number(this.meta("created_at") ?? "0");
     }
     const now = this.now();
     const tool = toolOf(kind, name);
