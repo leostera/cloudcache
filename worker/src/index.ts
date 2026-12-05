@@ -3,7 +3,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 
 interface Env {
   BUCKET: R2Bucket;
-  /** Shared Bearer token set via `wrangler secret put CLOUDCACHE_TOKEN`. */
+  /** Shared Bearer token set via `cf workers secrets update`. */
   CLOUDCACHE_TOKEN?: string;
   /**
    * Optional explicit auth mode when CLOUDCACHE_TOKEN is not set:

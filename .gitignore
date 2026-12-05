@@ -1,4 +1,6 @@
 /target
+/dist
 /node_modules
 /worker/node_modules
-/worker/.wrangler
+/.cloudflare
+/worker/.cloudflare

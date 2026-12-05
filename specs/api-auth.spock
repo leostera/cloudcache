@@ -42,7 +42,7 @@ impl State {
         }
     }
 
-    // Operator configures `wrangler secret put CLOUDCACHE_TOKEN`.
+    // Operator configures CLOUDCACHE_TOKEN via `cf workers secrets update`.
     action configure_token(self) -> State {
         require !self.token_configured;
         Self { ..self, token_configured: true }
