@@ -8,4 +8,4 @@
 /.cloudflare
 /packages/*/.cloudflare
 /sites/*/.cloudflare
-src/ui/assets.generated.ts
+/packages/cloudcache-cli/src/ui/assets.generated.ts
