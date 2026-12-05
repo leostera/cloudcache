@@ -1,6 +1,6 @@
 {
   "name": "cloudcache-cli",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "description": "Content-addressed lazy build and dependency cache on Cloudflare R2: `npx cloudcache-cli create`, then deploy to your own Cloudflare account.",
   "keywords": [
