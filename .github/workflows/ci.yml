@@ -20,7 +20,13 @@ jobs:
           components: clippy
       - name: Install Linux FUSE headers
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev pkg-config
+      - uses: oven-sh/setup-bun@v2
+        if: runner.os == 'Linux'
+      - uses: astral-sh/setup-uv@v6
+        if: runner.os == 'Linux'
+        with:
+          enable-cache: false
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build release
@@ -31,6 +37,12 @@ jobs:
         env:
           RUSTFLAGS: --cfg loom
         run: cargo test -p cloudcache-core --lib
+      - name: End-to-end tests over FUSE
+        if: runner.os == 'Linux'
+        run: |
+          bun install --frozen-lockfile
+          bun run pkg:build
+          bunx vitest run tests/daemon-and-shims.test.ts tests/uv-recipe.test.ts tests/ledger.test.ts
 
   js-and-spock:
     name: TypeScript, Spock, Z3 & Conformance
@@ -40,6 +52,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: oven-sh/setup-bun@v2
       - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
       - name: Install Z3
         run: brew install z3
       - name: Install JS deps

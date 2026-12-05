@@ -54,6 +54,7 @@ impl MountedTree {
                 dirty_dir.clone(),
                 &mountpoint,
                 handle,
+                fs.stats.clone(),
             )?;
             return Ok(Self {
                 mountpoint,
@@ -126,6 +127,9 @@ impl MountedTree {
             }
             #[cfg(target_os = "linux")]
             MountBackend::Fuse { _session } => {
+                // Dropping an auto-unmount session only asks a helper to unmount later. Unmount
+                // first, so the mountpoint is free once this returns.
+                unmount_path(&self.mountpoint)?;
                 drop(_session);
             }
         }
@@ -134,6 +138,22 @@ impl MountedTree {
     }
 }
 
+/// Unmounts synchronously. On Linux, FUSE mounts go through `fusermount3 -u`, which works
+/// without root; anything else falls back to `umount`.
+#[cfg(target_os = "linux")]
+pub fn unmount_path(mountpoint: &Path) -> Result<()> {
+    for (bin, args) in [("fusermount3", &["-u"][..]), ("fusermount", &["-u"][..]), ("umount", &[][..])] {
+        if let Ok(status) = Command::new(bin).args(args).arg(mountpoint).stderr(std::process::Stdio::null()).status()
+            && status.success()
+        {
+            return Ok(());
+        }
+    }
+    let _ = Command::new("umount").arg("-l").arg(mountpoint).status();
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn unmount_path(mountpoint: &Path) -> Result<()> {
     let umount_bin = if cfg!(target_os = "macos") {
         "/sbin/umount"

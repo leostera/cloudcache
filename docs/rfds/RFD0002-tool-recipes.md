@@ -90,8 +90,6 @@ published.
 ## Drawbacks
 
 - Probes add one short subprocess per install.
-- On Linux the FUSE layer does not implement `symlink` or `rename` yet, so the `uv` fixup fails
-  there and every `uv` hit falls back to a real install. macOS (NFSv3) supports both.
 - The `uv` fixup depends on `uv venv --allow-existing` keeping installed packages, which is uv's
   documented behaviour but not something CloudCache controls.
 

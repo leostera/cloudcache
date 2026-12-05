@@ -20,6 +20,7 @@ use tokio::runtime::Handle;
 
 use crate::blob_store::{BlobStore, read_exact_slice, read_file_range};
 use crate::manifest::{BlobEncoding, BlobHash, EntryKind, Manifest};
+use crate::vfs::FsStats;
 
 const TTL: Duration = Duration::from_secs(60);
 
@@ -64,6 +65,8 @@ pub struct CloudCacheFuse {
     rt: Handle,
     uid: u32,
     gid: u32,
+    /// Shared with the mount's `CloudCacheFs`, so `cloudcache status` reports FUSE activity.
+    stats: Arc<FsStats>,
 }
 
 impl CloudCacheFuse {
@@ -72,6 +75,7 @@ impl CloudCacheFuse {
         blobs: Arc<BlobStore>,
         dirty_dir: PathBuf,
         rt: Handle,
+        stats: Arc<FsStats>,
     ) -> Result<Self> {
         fs::create_dir_all(&dirty_dir)?;
         let mut nodes = HashMap::with_capacity(manifest.entries.len());
@@ -131,6 +135,7 @@ impl CloudCacheFuse {
             rt,
             uid,
             gid,
+            stats,
         })
     }
 
@@ -224,6 +229,7 @@ impl CloudCacheFuse {
 
 impl Filesystem for CloudCacheFuse {
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        self.stats.lookups.fetch_add(1, Ordering::Relaxed);
         let tree = self.tree.read();
         let Some(dir) = tree.nodes.get(&parent) else {
             reply.error(libc::ENOENT);
@@ -243,6 +249,7 @@ impl Filesystem for CloudCacheFuse {
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        self.stats.getattrs.fetch_add(1, Ordering::Relaxed);
         let tree = self.tree.read();
         if let Some(node) = tree.nodes.get(&ino) {
             reply.attr(&TTL, &self.attr_of(node));
@@ -252,6 +259,7 @@ impl Filesystem for CloudCacheFuse {
     }
 
     fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+        self.stats.readlinks.fetch_add(1, Ordering::Relaxed);
         let tree = self.tree.read();
         match tree.nodes.get(&ino).map(|n| &n.kind) {
             Some(FuseNodeKind::Symlink { target }) => reply.data(target),
@@ -268,6 +276,7 @@ impl Filesystem for CloudCacheFuse {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
+        self.stats.readdirs.fetch_add(1, Ordering::Relaxed);
         let tree = self.tree.read();
         let Some(dir) = tree.nodes.get(&ino) else {
             reply.error(libc::ENOENT);
@@ -311,6 +320,8 @@ impl Filesystem for CloudCacheFuse {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
+        self.stats.reads.fetch_add(1, Ordering::Relaxed);
+        self.stats.unique_files_read.lock().insert(ino);
         let backing = {
             let tree = self.tree.read();
             match tree.nodes.get(&ino).map(|n| &n.kind) {
@@ -360,6 +371,7 @@ impl Filesystem for CloudCacheFuse {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
+        self.stats.writes.fetch_add(1, Ordering::Relaxed);
         let dst = match self.ensure_dirty(ino) {
             Ok(p) => p,
             Err(e) => {
@@ -452,49 +464,214 @@ impl Filesystem for CloudCacheFuse {
         parent: u64,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         _flags: i32,
         reply: ReplyCreate,
     ) {
         let mut tree = self.tree.write();
-        let ino = tree.next_ino;
-        tree.next_ino += 1;
-        let dst = self.dirty_dir.join(format!("{ino}"));
+        let dst = self.dirty_dir.join(format!("{}", tree.next_ino));
         if fs::write(&dst, []).is_err() {
             reply.error(libc::EIO);
             return;
         }
-        let node = FuseNode {
-            ino,
-            parent,
-            mode: mode & 0o7777,
-            mtime: SystemTime::now(),
-            kind: FuseNodeKind::File(FuseBacking::Dirty { path: dst, size: 0 }),
-        };
-        let attr = self.attr_of(&node);
-        if let Some(p) = tree.nodes.get_mut(&parent)
-            && let FuseNodeKind::Dir { children } = &mut p.kind
-        {
-            children.insert(name.as_bytes().to_vec(), ino);
-        } else {
-            reply.error(libc::ENOENT);
-            return;
+        let kind = FuseNodeKind::File(FuseBacking::Dirty { path: dst, size: 0 });
+        match tree.insert_new(parent, name.as_bytes(), mode & !umask, kind) {
+            Ok(ino) => reply.created(&TTL, &self.attr_of(&tree.nodes[&ino]), 0, 0, 0),
+            Err(e) => reply.error(e),
         }
-        tree.nodes.insert(ino, node);
-        reply.created(&TTL, &attr, 0, 0, 0);
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let mut tree = self.tree.write();
-        if let Some(p) = tree.nodes.get_mut(&parent)
-            && let FuseNodeKind::Dir { children } = &mut p.kind
-            && let Some(ino) = children.remove(name.as_bytes())
-        {
-            tree.nodes.remove(&ino);
-            reply.ok();
-            return;
+        match tree.child(parent, name.as_bytes()) {
+            Ok(ino) if matches!(tree.nodes[&ino].kind, FuseNodeKind::Dir { .. }) => {
+                reply.error(libc::EISDIR)
+            }
+            Ok(ino) => {
+                tree.detach(parent, name.as_bytes());
+                tree.remove_subtree(ino);
+                reply.ok();
+            }
+            Err(e) => reply.error(e),
         }
-        reply.error(libc::ENOENT);
+    }
+
+    fn mkdir(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let mut tree = self.tree.write();
+        let kind = FuseNodeKind::Dir {
+            children: HashMap::new(),
+        };
+        match tree.insert_new(parent, name.as_bytes(), mode & !umask, kind) {
+            Ok(ino) => reply.entry(&TTL, &self.attr_of(&tree.nodes[&ino]), 0),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let mut tree = self.tree.write();
+        let ino = match tree.child(parent, name.as_bytes()) {
+            Ok(ino) => ino,
+            Err(e) => return reply.error(e),
+        };
+        match &tree.nodes[&ino].kind {
+            FuseNodeKind::Dir { children } if children.is_empty() => {
+                tree.detach(parent, name.as_bytes());
+                tree.nodes.remove(&ino);
+                reply.ok();
+            }
+            FuseNodeKind::Dir { .. } => reply.error(libc::ENOTEMPTY),
+            _ => reply.error(libc::ENOTDIR),
+        }
+    }
+
+    fn symlink(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        link_name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        let mut tree = self.tree.write();
+        let kind = FuseNodeKind::Symlink {
+            target: target.as_os_str().as_bytes().to_vec(),
+        };
+        match tree.insert_new(parent, link_name.as_bytes(), 0o777, kind) {
+            Ok(ino) => reply.entry(&TTL, &self.attr_of(&tree.nodes[&ino]), 0),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn rename(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        let mut tree = self.tree.write();
+        match tree.rename(parent, name.as_bytes(), newparent, newname.as_bytes(), flags) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+}
+
+impl FuseTree {
+    /// The inode named `name` in directory `parent`.
+    fn child(&self, parent: u64, name: &[u8]) -> Result<u64, i32> {
+        match self.nodes.get(&parent).map(|n| &n.kind) {
+            Some(FuseNodeKind::Dir { children }) => children.get(name).copied().ok_or(libc::ENOENT),
+            Some(_) => Err(libc::ENOTDIR),
+            None => Err(libc::ENOENT),
+        }
+    }
+
+    fn children_mut(&mut self, dir: u64) -> Result<&mut HashMap<Vec<u8>, u64>, i32> {
+        match self.nodes.get_mut(&dir).map(|n| &mut n.kind) {
+            Some(FuseNodeKind::Dir { children }) => Ok(children),
+            Some(_) => Err(libc::ENOTDIR),
+            None => Err(libc::ENOENT),
+        }
+    }
+
+    fn detach(&mut self, parent: u64, name: &[u8]) -> Option<u64> {
+        self.children_mut(parent).ok()?.remove(name)
+    }
+
+    /// Adds a new node under `parent`, failing if the name is taken.
+    fn insert_new(&mut self, parent: u64, name: &[u8], mode: u32, kind: FuseNodeKind) -> Result<u64, i32> {
+        let ino = self.next_ino;
+        let children = self.children_mut(parent)?;
+        if children.contains_key(name) {
+            return Err(libc::EEXIST);
+        }
+        children.insert(name.to_vec(), ino);
+        self.next_ino += 1;
+        self.nodes.insert(
+            ino,
+            FuseNode {
+                ino,
+                parent,
+                mode: mode & 0o7777,
+                mtime: SystemTime::now(),
+                kind,
+            },
+        );
+        Ok(ino)
+    }
+
+    fn remove_subtree(&mut self, ino: u64) {
+        let mut stack = vec![ino];
+        while let Some(ino) = stack.pop() {
+            if let Some(FuseNode {
+                kind: FuseNodeKind::Dir { children },
+                ..
+            }) = self.nodes.remove(&ino)
+            {
+                stack.extend(children.into_values());
+            }
+        }
+    }
+
+    /// True if `ino` is `ancestor` or lies below it.
+    fn is_within(&self, mut ino: u64, ancestor: u64) -> bool {
+        loop {
+            if ino == ancestor {
+                return true;
+            }
+            match self.nodes.get(&ino) {
+                Some(node) if node.parent != ino && ino != 1 => ino = node.parent,
+                _ => return false,
+            }
+        }
+    }
+
+    /// POSIX rename: replaces a file, or an empty directory, at the destination.
+    fn rename(&mut self, parent: u64, name: &[u8], newparent: u64, newname: &[u8], flags: u32) -> Result<(), i32> {
+        let ino = self.child(parent, name)?;
+        self.children_mut(newparent)?;
+        let is_dir = matches!(self.nodes[&ino].kind, FuseNodeKind::Dir { .. });
+        if is_dir && self.is_within(newparent, ino) {
+            return Err(libc::EINVAL);
+        }
+        let existing = self.child(newparent, newname).ok();
+        if flags & libc::RENAME_NOREPLACE != 0 && existing.is_some() {
+            return Err(libc::EEXIST);
+        }
+        if flags & !libc::RENAME_NOREPLACE != 0 {
+            return Err(libc::EINVAL);
+        }
+        if let Some(old) = existing {
+            if old == ino {
+                return Ok(());
+            }
+            match (&self.nodes[&old].kind, is_dir) {
+                (FuseNodeKind::Dir { children }, true) if !children.is_empty() => return Err(libc::ENOTEMPTY),
+                (FuseNodeKind::Dir { .. }, false) => return Err(libc::EISDIR),
+                (FuseNodeKind::Dir { .. }, true) => {}
+                (_, true) => return Err(libc::ENOTDIR),
+                (_, false) => {}
+            }
+            self.remove_subtree(old);
+        }
+        self.detach(parent, name);
+        self.children_mut(newparent)?.insert(newname.to_vec(), ino);
+        if let Some(node) = self.nodes.get_mut(&ino) {
+            node.parent = newparent;
+        }
+        Ok(())
     }
 }
 
@@ -504,8 +681,9 @@ pub fn mount_fuse(
     dirty_dir: PathBuf,
     mountpoint: &Path,
     rt: Handle,
+    stats: Arc<FsStats>,
 ) -> Result<BackgroundSession> {
-    let fs = CloudCacheFuse::from_manifest(manifest, blobs, dirty_dir, rt)?;
+    let fs = CloudCacheFuse::from_manifest(manifest, blobs, dirty_dir, rt, stats)?;
     let options = vec![
         MountOption::FSName("cloudcache".to_owned()),
         MountOption::AutoUnmount,
