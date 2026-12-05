@@ -1,0 +1,292 @@
+mod blob_store;
+mod manifest;
+mod mock_remote;
+mod vfs;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use nfsserve::tcp::{NFSTcp, NFSTcpListener};
+
+use crate::blob_store::BlobStore;
+use crate::manifest::{Manifest, ingest_dir};
+use crate::vfs::CloudCacheFs;
+
+#[derive(Parser)]
+#[command(name = "cloudcache", about = "Content-addressed lazy build cache over NFSv3 + HTTP/R2")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Walk a directory, deduplicate blobs into a CAS store, and emit a binary manifest.
+    Ingest {
+        /// Source directory to ingest (e.g. node_modules or target).
+        source: PathBuf,
+        /// Content-addressed blob store directory.
+        #[arg(long)]
+        store: PathBuf,
+        /// Output path for the binary manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+    },
+    /// Run a local HTTP remote server simulating a Cloudflare Worker + R2 bucket.
+    MockRemote {
+        /// CAS blob store directory.
+        #[arg(long)]
+        store: PathBuf,
+        /// Listen address.
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: SocketAddr,
+        /// Simulated per-request latency in milliseconds.
+        #[arg(long, default_value_t = 0)]
+        latency_ms: u64,
+    },
+    /// Mount a manifest (or empty tree) at <mountpoint> and run a command, then unmount and report stats.
+    Run {
+        /// Optional manifest file to mount (omit for an empty writable tree).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Optional path to write updated manifest after committing dirty files.
+        #[arg(long)]
+        save_manifest: Option<PathBuf>,
+        /// Local bounded LRU blob cache directory.
+        #[arg(long)]
+        cache: PathBuf,
+        /// Maximum local blob cache size in MiB.
+        #[arg(long, default_value_t = 256)]
+        max_cache_mb: u64,
+        /// Remote HTTP base URL (e.g. http://127.0.0.1:8787).
+        #[arg(long)]
+        remote: Option<String>,
+        /// Directory where the NFSv3 filesystem will be mounted.
+        #[arg(long)]
+        mount: PathBuf,
+        /// Working directory for the command.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Use locallocks (supports flock/fcntl locally in kernel for cargo).
+        #[arg(long, default_value_t = true)]
+        locallocks: bool,
+        /// Command and arguments to run while mounted.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Ingest {
+            source,
+            store,
+            manifest,
+        } => {
+            let t0 = Instant::now();
+            let r = ingest_dir(&source, &store, &manifest)?;
+            let elapsed = t0.elapsed();
+            println!(
+                "ingested {} in {:.2}s",
+                source.display(),
+                elapsed.as_secs_f64()
+            );
+            println!(
+                "  entries:  {} dirs, {} files, {} symlinks",
+                r.dir_count, r.file_count, r.symlink_count
+            );
+            println!(
+                "  logical:  {:.1} MiB ({} bytes)",
+                mib(r.logical_bytes),
+                r.logical_bytes
+            );
+            println!(
+                "  unique:   {} blobs, {:.1} MiB ({:.1}% of logical)",
+                r.unique_blobs_in_tree,
+                mib(r.unique_bytes_in_tree),
+                pct(r.unique_bytes_in_tree, r.logical_bytes)
+            );
+            println!(
+                "  new:      {} blobs, {:.1} MiB written to store",
+                r.new_blobs_written,
+                mib(r.new_bytes_written)
+            );
+            println!(
+                "  manifest: {:.2} MiB ({})",
+                mib(r.manifest_bytes),
+                manifest.display()
+            );
+        }
+        Cmd::MockRemote {
+            store,
+            listen,
+            latency_ms,
+        } => {
+            mock_remote::run_mock_remote(store, listen, latency_ms).await?;
+        }
+        Cmd::Run {
+            manifest,
+            save_manifest,
+            cache,
+            max_cache_mb,
+            remote,
+            mount,
+            cwd,
+            locallocks,
+            command,
+        } => {
+            let t_load = Instant::now();
+            let tree = match &manifest {
+                Some(p) => Manifest::read_from_file(p)?,
+                None => Manifest::empty_root(),
+            };
+            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+            let blobs_dir = cache.join("blobs");
+            let dirty_dir = cache.join("dirty");
+            let blobs = Arc::new(BlobStore::new(
+                blobs_dir,
+                max_cache_mb * 1024 * 1024,
+                remote,
+            )?);
+            let fs = CloudCacheFs::from_manifest(tree, blobs.clone(), dirty_dir)?;
+
+            let listener = NFSTcpListener::bind("127.0.0.1:0", fs.clone()).await?;
+            let port = listener.get_listen_port();
+            let server_task = tokio::spawn(async move {
+                let _ = listener.handle_forever().await;
+            });
+
+            std::fs::create_dir_all(&mount)?;
+            let t_mount = Instant::now();
+            mount_nfs(port, &mount, locallocks)?;
+            let mount_ms = t_mount.elapsed().as_secs_f64() * 1000.0;
+
+            let t_cmd = Instant::now();
+            let mut proc = Command::new(&command[0]);
+            proc.args(&command[1..]);
+            if let Some(dir) = &cwd {
+                proc.current_dir(dir);
+            }
+            let status_res = proc.status();
+            let cmd_secs = t_cmd.elapsed().as_secs_f64();
+
+            if let Some(out_manifest) = &save_manifest {
+                let committed = fs.commit_to_manifest().await?;
+                committed.write_to_file(out_manifest)?;
+            }
+
+            let unmount_res = unmount_nfs(&mount);
+            server_task.abort();
+
+            let fs_stats = fs.stats.snapshot();
+            let cache_stats = blobs.stats.snapshot();
+            let local_bytes = blobs.local_bytes();
+            let local_blobs = blobs.local_blob_count();
+
+            eprintln!("--- cloudcache stats ---");
+            eprintln!(
+                "  manifest_load: {:.1}ms | mount: {:.1}ms | command: {:.2}s",
+                load_ms, mount_ms, cmd_secs
+            );
+            eprintln!(
+                "  vfs ops: lookups={} getattrs={} readdirs={} readlinks={} reads={} writes={}",
+                fs_stats.lookups,
+                fs_stats.getattrs,
+                fs_stats.readdirs,
+                fs_stats.readlinks,
+                fs_stats.reads,
+                fs_stats.writes,
+            );
+            eprintln!(
+                "  files opened: {} / {} ({:.1}%)",
+                fs_stats.unique_files_read,
+                fs_stats.total_files_in_tree,
+                pct(fs_stats.unique_files_read as u64, fs_stats.total_files_in_tree),
+            );
+            eprintln!(
+                "  remote fetched: {} blobs, {:.2} MiB / {:.1} MiB logical ({:.1}%)",
+                cache_stats.remote_fetches,
+                mib(cache_stats.remote_bytes),
+                mib(fs_stats.logical_tree_bytes),
+                pct(cache_stats.remote_bytes, fs_stats.logical_tree_bytes),
+            );
+            eprintln!(
+                "  local cache: {} blobs, {:.2} MiB (cap {} MiB) | hits={} evictions={} ({:.2} MiB)",
+                local_blobs,
+                mib(local_bytes),
+                max_cache_mb,
+                cache_stats.local_hits,
+                cache_stats.evictions,
+                mib(cache_stats.evicted_bytes),
+            );
+
+            unmount_res?;
+            let status = status_res.context("failed to execute command")?;
+            if !status.success() {
+                bail!("command exited with status {status}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mount_nfs(port: u16, mountpoint: &Path, locallocks: bool) -> Result<()> {
+    let lock_opt = if locallocks { "locallocks" } else { "nolocks" };
+    let opts = format!("{lock_opt},vers=3,tcp,port={port},mountport={port}");
+    let out = Command::new("/sbin/mount_nfs")
+        .args(["-o", &opts, "127.0.0.1:/"])
+        .arg(mountpoint)
+        .output()
+        .context("spawn /sbin/mount_nfs")?;
+    if !out.status.success() {
+        bail!(
+            "mount_nfs failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn unmount_nfs(mountpoint: &Path) -> Result<()> {
+    let out = Command::new("/sbin/umount")
+        .arg(mountpoint)
+        .output()
+        .context("spawn /sbin/umount")?;
+    if !out.status.success() {
+        // Retry with -f if macOS still holds a transient lookup ref.
+        let out2 = Command::new("/sbin/umount")
+            .arg("-f")
+            .arg(mountpoint)
+            .output()
+            .context("spawn /sbin/umount -f")?;
+        if !out2.status.success() {
+            bail!(
+                "umount failed ({}): {}",
+                out2.status,
+                String::from_utf8_lossy(&out2.stderr).trim()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn pct(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (part as f64 / total as f64) * 100.0
+    }
+}

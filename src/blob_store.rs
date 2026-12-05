@@ -1,0 +1,312 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
+use walkdir::WalkDir;
+
+use crate::manifest::{BlobHash, blob_path};
+
+#[derive(Default)]
+pub struct CacheStats {
+    pub local_hits: AtomicU64,
+    pub remote_fetches: AtomicU64,
+    pub remote_bytes: AtomicU64,
+    pub evictions: AtomicU64,
+    pub evicted_bytes: AtomicU64,
+    pub uploads: AtomicU64,
+    pub uploaded_bytes: AtomicU64,
+}
+
+impl CacheStats {
+    pub fn snapshot(&self) -> CacheStatsSnapshot {
+        CacheStatsSnapshot {
+            local_hits: self.local_hits.load(Ordering::Relaxed),
+            remote_fetches: self.remote_fetches.load(Ordering::Relaxed),
+            remote_bytes: self.remote_bytes.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            evicted_bytes: self.evicted_bytes.load(Ordering::Relaxed),
+            uploads: self.uploads.load(Ordering::Relaxed),
+            uploaded_bytes: self.uploaded_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CacheStatsSnapshot {
+    pub local_hits: u64,
+    pub remote_fetches: u64,
+    pub remote_bytes: u64,
+    pub evictions: u64,
+    pub evicted_bytes: u64,
+    pub uploads: u64,
+    pub uploaded_bytes: u64,
+}
+
+struct LruState {
+    entries: HashMap<BlobHash, (u64, u64)>, // hash -> (size, gen)
+    queue: VecDeque<(BlobHash, u64)>,       // (hash, gen)
+    next_gen: u64,
+    total_bytes: u64,
+}
+
+impl LruState {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            queue: VecDeque::new(),
+            next_gen: 1,
+            total_bytes: 0,
+        }
+    }
+
+    fn touch(&mut self, hash: &BlobHash) -> bool {
+        if let Some((_size, gen_slot)) = self.entries.get_mut(hash) {
+            let g = self.next_gen;
+            self.next_gen += 1;
+            *gen_slot = g;
+            self.queue.push_back((*hash, g));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert(&mut self, hash: BlobHash, size: u64) {
+        let g = self.next_gen;
+        self.next_gen += 1;
+        if let Some((old_size, _)) = self.entries.insert(hash, (size, g)) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_size);
+        }
+        self.total_bytes += size;
+        self.queue.push_back((hash, g));
+    }
+
+    fn evict_over(&mut self, max_bytes: u64, protect: Option<BlobHash>) -> Vec<(BlobHash, u64)> {
+        let mut evicted = Vec::new();
+        while self.total_bytes > max_bytes {
+            let Some((hash, g)) = self.queue.pop_front() else {
+                break;
+            };
+            if Some(hash) == protect {
+                // Skip protecting the just-fetched entry; if queue empties we stop.
+                continue;
+            }
+            let Some(&(size, cur_gen)) = self.entries.get(&hash) else {
+                continue;
+            };
+            if cur_gen != g {
+                // Stale queue entry from an older touch.
+                continue;
+            }
+            self.entries.remove(&hash);
+            self.total_bytes = self.total_bytes.saturating_sub(size);
+            evicted.push((hash, size));
+        }
+        evicted
+    }
+}
+
+pub struct BlobStore {
+    cache_dir: PathBuf,
+    max_bytes: u64,
+    remote_url: Option<String>,
+    http: reqwest::Client,
+    lru: Mutex<LruState>,
+    inflight: Mutex<HashMap<BlobHash, Arc<AsyncMutex<()>>>>,
+    pub stats: CacheStats,
+}
+
+impl BlobStore {
+    pub fn new(cache_dir: PathBuf, max_bytes: u64, remote_url: Option<String>) -> Result<Self> {
+        fs::create_dir_all(&cache_dir)?;
+        let mut lru = LruState::new();
+        // Scan existing blobs on disk so warm restarts inherit cache state.
+        for entry in WalkDir::new(&cache_dir).min_depth(3).max_depth(3) {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let Ok(hash) = BlobHash::from_hex(name) else {
+                continue;
+            };
+            if let Ok(meta) = entry.metadata() {
+                lru.insert(hash, meta.len());
+            }
+        }
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(64)
+            .tcp_nodelay(true)
+            .build()?;
+        Ok(Self {
+            cache_dir,
+            max_bytes,
+            remote_url: remote_url.map(|u| u.trim_end_matches('/').to_owned()),
+            http,
+            lru: Mutex::new(lru),
+            inflight: Mutex::new(HashMap::new()),
+            stats: CacheStats::default(),
+        })
+    }
+
+    pub fn local_bytes(&self) -> u64 {
+        self.lru.lock().total_bytes
+    }
+
+    pub fn local_blob_count(&self) -> usize {
+        self.lru.lock().entries.len()
+    }
+
+    pub fn path_for(&self, hash: &BlobHash) -> PathBuf {
+        blob_path(&self.cache_dir, hash)
+    }
+
+    pub async fn ensure_local(&self, hash: BlobHash) -> Result<PathBuf> {
+        let local_path = self.path_for(&hash);
+        if self.lru.lock().touch(&hash) && local_path.exists() {
+            self.stats.local_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(local_path);
+        }
+
+        // Singleflight per blob hash so concurrent NFS reads don't stampede remote.
+        let lock = {
+            let mut map = self.inflight.lock();
+            map.entry(hash)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+
+        if self.lru.lock().touch(&hash) && local_path.exists() {
+            self.stats.local_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(local_path);
+        }
+
+        let Some(remote) = &self.remote_url else {
+            bail!("blob {:?} missing locally and no remote configured", hash);
+        };
+
+        let url = format!("{remote}/b/{}", hash.to_hex());
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        if !resp.status().is_success() {
+            bail!("GET {url} returned {}", resp.status());
+        }
+        let bytes = resp.bytes().await?;
+        let actual = blake3::hash(&bytes);
+        if actual.as_bytes() != &hash.0 {
+            bail!(
+                "corrupt blob from remote: expected {:?}, got {}",
+                hash,
+                actual.to_hex()
+            );
+        }
+
+        let size = bytes.len() as u64;
+        self.write_local_blob(&local_path, &bytes).await?;
+
+        self.stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
+        self.stats.remote_bytes.fetch_add(size, Ordering::Relaxed);
+
+        let to_remove = {
+            let mut lru = self.lru.lock();
+            lru.insert(hash, size);
+            lru.evict_over(self.max_bytes, Some(hash))
+        };
+        for (ev_hash, ev_size) in to_remove {
+            let p = self.path_for(&ev_hash);
+            let _ = tokio::fs::remove_file(&p).await;
+            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .evicted_bytes
+                .fetch_add(ev_size, Ordering::Relaxed);
+        }
+
+        // Clean up inflight entry when no other waiters hold the Arc.
+        {
+            let mut map = self.inflight.lock();
+            if let Some(arc) = map.get(&hash)
+                && Arc::strong_count(arc) == 2
+            {
+                map.remove(&hash);
+            }
+        }
+
+        Ok(local_path)
+    }
+
+    pub async fn read_range(&self, hash: BlobHash, offset: u64, count: u32) -> Result<Vec<u8>> {
+        let path = self.ensure_local(hash).await?;
+        tokio::task::spawn_blocking(move || read_file_range(&path, offset, count)).await?
+    }
+
+    pub async fn store_bytes(self: &Arc<Self>, bytes: Vec<u8>) -> Result<BlobHash> {
+        let hash = BlobHash(*blake3::hash(&bytes).as_bytes());
+        let size = bytes.len() as u64;
+        let local_path = self.path_for(&hash);
+        if !local_path.exists() {
+            self.write_local_blob(&local_path, &bytes).await?;
+        }
+        let to_remove = {
+            let mut lru = self.lru.lock();
+            lru.insert(hash, size);
+            lru.evict_over(self.max_bytes, Some(hash))
+        };
+        for (ev_hash, ev_size) in to_remove {
+            let p = self.path_for(&ev_hash);
+            let _ = tokio::fs::remove_file(&p).await;
+            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .evicted_bytes
+                .fetch_add(ev_size, Ordering::Relaxed);
+        }
+
+        if let Some(remote) = self.remote_url.clone() {
+            let this = self.clone();
+            tokio::spawn(async move {
+                let url = format!("{remote}/b/{}", hash.to_hex());
+                if let Ok(resp) = this.http.put(&url).body(bytes).send().await
+                    && resp.status().is_success()
+                {
+                    this.stats.uploads.fetch_add(1, Ordering::Relaxed);
+                    this.stats.uploaded_bytes.fetch_add(size, Ordering::Relaxed);
+                }
+            });
+        }
+        Ok(hash)
+    }
+
+    async fn write_local_blob(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        if let Some(p) = path.parent() {
+            tokio::fs::create_dir_all(p).await?;
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        tokio::fs::write(&tmp, bytes).await?;
+        tokio::fs::rename(&tmp, path).await?;
+        Ok(())
+    }
+}
+
+pub fn read_file_range(path: &Path, offset: u64, count: u32) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let len = file.metadata()?.len();
+    if offset >= len {
+        return Ok(Vec::new());
+    }
+    let to_read = (len - offset).min(count as u64) as usize;
+    let mut buf = vec![0u8; to_read];
+    file.read_exact_at(&mut buf, offset)?;
+    Ok(buf)
+}
