@@ -9,3 +9,4 @@ pub mod push;
 pub mod recipes;
 pub mod shim;
 pub mod vfs;
+pub mod workspace;

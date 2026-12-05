@@ -65,7 +65,7 @@ Measured against a live Cloudflare Worker + R2 bucket (WEUR) from an Apple Silic
 - **Loom (`crates/cloudcache-core/`):** Exhaustive thread & future interleaving checks with Loom-instrumented `tokio::sync` (`RUSTFLAGS="--cfg loom" cargo test -p cloudcache-core --lib`).
 - **Runtime conformance (`tests/`):** End-to-end `vitest-spock` suite running the real Worker in Miniflare (real R2) and the real Rust binary over real OS mounts.
 
-See [docs/setup.md](docs/setup.md) for the full onboarding guide (also served at `https://cloudcache.leostera.dev/setup.md`; `https://cloudcache.leostera.dev/llms.txt` describes the project for LLMs) and [RFD 0001](docs/rfds/RFD0001-cloudcache.md) for the architecture, wire format (`CCFS0003`), and tradeoffs. [RFD 0002](docs/rfds/RFD0002-tool-recipes.md) covers tool recipes, [RFD 0003](docs/rfds/RFD0003-ledger-retention-and-dashboard.md) retention and the dashboard, and [RFD 0004](docs/rfds/RFD0004-bazel-remote-cache.md) the Bazel cache.
+See [docs/setup.md](docs/setup.md) for the full onboarding guide (also served at `https://cloudcache.leostera.dev/setup.md`; `https://cloudcache.leostera.dev/llms.txt` describes the project for LLMs) and [RFD 0001](docs/rfds/RFD0001-cloudcache.md) for the architecture, wire format (`CCFS0003`), and tradeoffs. [RFD 0002](docs/rfds/RFD0002-tool-recipes.md) covers tool recipes, [RFD 0003](docs/rfds/RFD0003-ledger-retention-and-dashboard.md) retention and the dashboard, [RFD 0004](docs/rfds/RFD0004-bazel-remote-cache.md) the Bazel cache, and [RFD 0005](docs/rfds/RFD0005-workspace-members.md) workspaces.
 
 ## License
 

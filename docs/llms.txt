@@ -17,6 +17,7 @@ To set someone up, fetch the setup guide below and follow it. It starts by askin
 - [RFD 0002: Tool recipes](https://github.com/leostera/cloudcache/blob/main/docs/rfds/RFD0002-tool-recipes.md): supported tools (pnpm, bun, npm, uv) and how cache keys are computed
 - [RFD 0003: Usage ledger, retention, and dashboard](https://github.com/leostera/cloudcache/blob/main/docs/rfds/RFD0003-ledger-retention-and-dashboard.md): how unused trees expire without breaking live ones
 - [RFD 0004: Bazel remote cache](https://github.com/leostera/cloudcache/blob/main/docs/rfds/RFD0004-bazel-remote-cache.md): using an instance as Bazel's `--remote_cache`
+- [RFD 0005: Workspace members](https://github.com/leostera/cloudcache/blob/main/docs/rfds/RFD0005-workspace-members.md): how pnpm, npm and bun workspaces are cached and restored
 
 ## Packages
 

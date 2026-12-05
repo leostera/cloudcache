@@ -133,8 +133,37 @@ struct PendingSmallFile {
     abs_path: PathBuf,
 }
 
+/// A directory from outside the source tree, grafted into the manifest at `at` (relative to the
+/// tree's root, e.g. `.cloudcache-workspace/packages/app/node_modules`).
+#[derive(Clone, Debug)]
+pub struct Graft {
+    pub at: PathBuf,
+    pub source: PathBuf,
+}
+
 pub fn ingest_dir(
     source_dir: &Path,
+    blob_store_dir: &Path,
+    manifest_out: &Path,
+    pack_small_files: bool,
+    compress: bool,
+) -> Result<IngestReport> {
+    ingest_dir_with_grafts(
+        source_dir,
+        &[],
+        blob_store_dir,
+        manifest_out,
+        pack_small_files,
+        compress,
+    )
+}
+
+/// Like [`ingest_dir`], with extra directories grafted into the tree. Intermediate directories of
+/// each graft point get the root's metadata. Graft points must be relative, must not already exist
+/// in the source tree, and must not repeat.
+pub fn ingest_dir_with_grafts(
+    source_dir: &Path,
+    grafts: &[Graft],
     blob_store_dir: &Path,
     manifest_out: &Path,
     pack_small_files: bool,
@@ -188,95 +217,157 @@ pub fn ingest_dir(
     let mut small_groups: BTreeMap<String, Vec<PendingSmallFile>> = BTreeMap::new();
     let mut buf = vec![0u8; 256 * 1024];
 
-    for entry in WalkDir::new(source_dir).follow_links(false).min_depth(1) {
-        let entry = entry?;
-        let path = entry.path();
-        let parent = path.parent().context("entry missing parent")?;
-        let parent_id = *path_to_id
-            .get(parent)
-            .with_context(|| format!("parent missing for {}", path.display()))?;
-        let meta = fs::symlink_metadata(path)?;
-        let file_type = meta.file_type();
-        let name = entry.file_name().as_encoded_bytes().to_vec();
-        let mode = meta.permissions().mode() & 0o7777;
-        let mtime_secs = meta.mtime().max(0) as u32;
-        let mtime_nanos = meta.mtime_nsec().max(0) as u32;
-
-        let id = next_id;
-        next_id += 1;
-
-        let kind = if file_type.is_dir() {
-            path_to_id.insert(path.to_path_buf(), id);
-            report.dir_count += 1;
-            EntryKind::Dir
-        } else if file_type.is_symlink() {
-            let target = fs::read_link(path)?;
-            report.symlink_count += 1;
-            EntryKind::Symlink {
-                target: target.into_os_string().into_encoded_bytes(),
-            }
-        } else if file_type.is_file() {
-            let size = meta.len();
-            report.file_count += 1;
-            report.logical_bytes += size;
-
-            if size == 0 {
-                EntryKind::File {
-                    blob_hash: BlobHash::EMPTY,
-                    encoding: BlobEncoding::Raw,
-                    blob_offset: 0,
-                    size: 0,
+    // The source tree first, then each graft, walked with its real root mapped to its graft point.
+    let mut roots: Vec<(PathBuf, PathBuf)> = vec![(source_dir.to_path_buf(), PathBuf::new())];
+    let mut virtual_dirs: HashMap<PathBuf, u64> = HashMap::new();
+    for graft in grafts {
+        if graft.at.as_os_str().is_empty()
+            || graft
+                .at
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            bail!("invalid graft point {}", graft.at.display());
+        }
+        if fs::symlink_metadata(source_dir.join(&graft.at)).is_ok() {
+            bail!(
+                "graft point {} already exists in {}",
+                graft.at.display(),
+                source_dir.display()
+            );
+        }
+        let graft_meta = fs::symlink_metadata(&graft.source)
+            .with_context(|| format!("stat {}", graft.source.display()))?;
+        if !graft_meta.is_dir() {
+            bail!(
+                "graft source is not a directory: {}",
+                graft.source.display()
+            );
+        }
+        let mut parent_id = root_id;
+        let mut at = PathBuf::new();
+        let components: Vec<_> = graft.at.components().collect();
+        for (i, component) in components.iter().enumerate() {
+            at.push(component);
+            let is_leaf = i + 1 == components.len();
+            if let Some(&id) = virtual_dirs.get(&at) {
+                if is_leaf {
+                    bail!("graft point {} given twice", graft.at.display());
                 }
-            } else if pack_small_files && size <= PACK_FILE_MAX_BYTES {
-                let rel = path.strip_prefix(source_dir)?.to_path_buf();
-                let group = package_group_key(&rel);
-                let entry_idx = entries.len();
-                small_groups
-                    .entry(group)
-                    .or_default()
-                    .push(PendingSmallFile {
-                        entry_idx,
-                        rel_path: rel,
-                        abs_path: path.to_path_buf(),
-                    });
-                // Placeholder patched once its package pack is finalized.
-                EntryKind::File {
-                    blob_hash: BlobHash::EMPTY,
-                    encoding: BlobEncoding::Raw,
-                    blob_offset: 0,
-                    size,
+                parent_id = id;
+                continue;
+            }
+            let meta = if is_leaf { &graft_meta } else { &root_meta };
+            let id = next_id;
+            next_id += 1;
+            entries.push(ManifestEntry {
+                id,
+                parent_id,
+                name: component.as_os_str().as_encoded_bytes().to_vec(),
+                mode: meta.permissions().mode() & 0o7777,
+                mtime_secs: meta.mtime().max(0) as u32,
+                mtime_nanos: meta.mtime_nsec().max(0) as u32,
+                kind: EntryKind::Dir,
+            });
+            report.dir_count += 1;
+            virtual_dirs.insert(at.clone(), id);
+            parent_id = id;
+        }
+        path_to_id.insert(graft.source.clone(), parent_id);
+        roots.push((graft.source.clone(), graft.at.clone()));
+    }
+
+    for (walk_root, graft_at) in &roots {
+        for entry in WalkDir::new(walk_root).follow_links(false).min_depth(1) {
+            let entry = entry?;
+            let path = entry.path();
+            let parent = path.parent().context("entry missing parent")?;
+            let parent_id = *path_to_id
+                .get(parent)
+                .with_context(|| format!("parent missing for {}", path.display()))?;
+            let meta = fs::symlink_metadata(path)?;
+            let file_type = meta.file_type();
+            let name = entry.file_name().as_encoded_bytes().to_vec();
+            let mode = meta.permissions().mode() & 0o7777;
+            let mtime_secs = meta.mtime().max(0) as u32;
+            let mtime_nanos = meta.mtime_nsec().max(0) as u32;
+
+            let id = next_id;
+            next_id += 1;
+
+            let kind = if file_type.is_dir() {
+                path_to_id.insert(path.to_path_buf(), id);
+                report.dir_count += 1;
+                EntryKind::Dir
+            } else if file_type.is_symlink() {
+                let target = fs::read_link(path)?;
+                report.symlink_count += 1;
+                EntryKind::Symlink {
+                    target: target.into_os_string().into_encoded_bytes(),
+                }
+            } else if file_type.is_file() {
+                let size = meta.len();
+                report.file_count += 1;
+                report.logical_bytes += size;
+
+                if size == 0 {
+                    EntryKind::File {
+                        blob_hash: BlobHash::EMPTY,
+                        encoding: BlobEncoding::Raw,
+                        blob_offset: 0,
+                        size: 0,
+                    }
+                } else if pack_small_files && size <= PACK_FILE_MAX_BYTES {
+                    let rel = graft_at.join(path.strip_prefix(walk_root)?);
+                    let group = package_group_key(&rel);
+                    let entry_idx = entries.len();
+                    small_groups
+                        .entry(group)
+                        .or_default()
+                        .push(PendingSmallFile {
+                            entry_idx,
+                            rel_path: rel,
+                            abs_path: path.to_path_buf(),
+                        });
+                    // Placeholder patched once its package pack is finalized.
+                    EntryKind::File {
+                        blob_hash: BlobHash::EMPTY,
+                        encoding: BlobEncoding::Raw,
+                        blob_offset: 0,
+                        size,
+                    }
+                } else {
+                    let (hash, encoding, stored_size) = ingest_standalone_file(
+                        path,
+                        size,
+                        blob_store_dir,
+                        compress,
+                        &mut buf,
+                        &mut seen_blobs,
+                        &mut report,
+                    )?;
+                    let _ = stored_size;
+                    EntryKind::File {
+                        blob_hash: hash,
+                        encoding,
+                        blob_offset: 0,
+                        size,
+                    }
                 }
             } else {
-                let (hash, encoding, stored_size) = ingest_standalone_file(
-                    path,
-                    size,
-                    blob_store_dir,
-                    compress,
-                    &mut buf,
-                    &mut seen_blobs,
-                    &mut report,
-                )?;
-                let _ = stored_size;
-                EntryKind::File {
-                    blob_hash: hash,
-                    encoding,
-                    blob_offset: 0,
-                    size,
-                }
-            }
-        } else {
-            continue;
-        };
+                continue;
+            };
 
-        entries.push(ManifestEntry {
-            id,
-            parent_id,
-            name,
-            mode,
-            mtime_secs,
-            mtime_nanos,
-            kind,
-        });
+            entries.push(ManifestEntry {
+                id,
+                parent_id,
+                name,
+                mode,
+                mtime_secs,
+                mtime_nanos,
+                kind,
+            });
+        }
     }
 
     // Assemble deterministic package-aligned packs.

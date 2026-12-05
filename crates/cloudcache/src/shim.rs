@@ -8,9 +8,10 @@ use anyhow::{Context, Result, bail};
 use crate::blob_store::HttpAuth;
 use crate::config::Config;
 use crate::daemon::{DaemonReq, DaemonResp, ensure_daemon_running, send_request};
-use crate::manifest::ingest_dir;
+use crate::manifest::ingest_dir_with_grafts;
 use crate::push::{push_manifest, remote_manifest_exists};
 use crate::recipes::{self, CacheKey, RECIPES, Recipe};
+use crate::workspace::{self, Members};
 
 /// Default directory for transparent PATH shims (`~/.cloudcache/shims`).
 pub fn default_shim_dir() -> Result<PathBuf> {
@@ -100,6 +101,21 @@ pub async fn sync_tree(
         );
         return Ok(());
     }
+    let grafts = if recipe.workspaces {
+        match workspace::members(&key.key_file)? {
+            Members::Known(members) => workspace::grafts(project_dir, &members),
+            Members::Unknown if workspace::has_member_modules(project_dir)? => {
+                eprintln!(
+                    "cloudcache: not sharing {}: workspace members need a text lockfile (bun.lock, not bun.lockb)",
+                    output.display()
+                );
+                return Ok(());
+            }
+            Members::Unknown => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     let cache_dir = cfg
         .cache_dir
         .clone()
@@ -108,12 +124,17 @@ pub async fn sync_tree(
     let manifest_path = cache_dir
         .join("manifests")
         .join(format!("{}.ccfs", key.name));
+    let members = match grafts.len() {
+        0 => String::new(),
+        1 => " and 1 workspace member".to_owned(),
+        n => format!(" and {n} workspace members"),
+    };
     eprintln!(
-        "cloudcache: packing + pushing {} as {}...",
+        "cloudcache: packing + pushing {}{members} as {}...",
         output.display(),
         key.name
     );
-    ingest_dir(&output, &stage_store, &manifest_path, true, true)?;
+    ingest_dir_with_grafts(&output, &grafts, &stage_store, &manifest_path, true, true)?;
     push_manifest(
         &manifest_path,
         &stage_store,
@@ -159,7 +180,9 @@ async fn mount_hit(
         DaemonResp::Err { error } => bail!("mount failed: {error}"),
         other => bail!("unexpected daemon response: {other:?}"),
     }
-    if let Err(e) = recipes::after_mount(recipe, project_dir, key, uv) {
+    let fixed = restore_members(recipe, project_dir, output)
+        .and_then(|()| recipes::after_mount(recipe, project_dir, key, uv));
+    if let Err(e) = fixed {
         let _ = send_request(
             &sock,
             &DaemonReq::Unmount {
@@ -168,6 +191,22 @@ async fn mount_hit(
         )
         .await;
         return Err(e);
+    }
+    Ok(())
+}
+
+/// Copies workspace members' `node_modules` out of the mounted tree into the checkout.
+fn restore_members(recipe: &Recipe, project_dir: &Path, output: &Path) -> Result<()> {
+    if !recipe.workspaces {
+        return Ok(());
+    }
+    let restored = workspace::restore(output, project_dir)?;
+    if !restored.is_empty() {
+        eprintln!(
+            "cloudcache: restored node_modules for {} workspace member{}",
+            restored.len(),
+            if restored.len() == 1 { "" } else { "s" }
+        );
     }
     Ok(())
 }

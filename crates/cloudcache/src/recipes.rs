@@ -45,7 +45,14 @@ pub struct Recipe {
     pub output_dir: &'static str,
     pub prepare: Prepare,
     pub after_mount: AfterMount,
+    /// The install also writes `node_modules` into workspace members, which are cached with the
+    /// root tree (RFD0005).
+    pub workspaces: bool,
 }
+
+/// Part of every key: bump it whenever what a tree holds changes meaning, so clients never mount
+/// a tree laid out for another version. 3: trees carry workspace members (0.3).
+pub const KEY_SCHEMA: &str = "3";
 
 const NODE_FLAGS: &[&str] = &["--frozen-lockfile", "--prefer-offline", "--ignore-scripts"];
 
@@ -59,6 +66,7 @@ pub const RECIPES: &[Recipe] = &[
         output_dir: "node_modules",
         prepare: Prepare::Nothing,
         after_mount: AfterMount::Nothing,
+        workspaces: true,
     },
     Recipe {
         tool: "bun",
@@ -69,6 +77,7 @@ pub const RECIPES: &[Recipe] = &[
         output_dir: "node_modules",
         prepare: Prepare::Nothing,
         after_mount: AfterMount::Nothing,
+        workspaces: true,
     },
     Recipe {
         tool: "npm",
@@ -79,6 +88,7 @@ pub const RECIPES: &[Recipe] = &[
         output_dir: "node_modules",
         prepare: Prepare::Nothing,
         after_mount: AfterMount::Nothing,
+        workspaces: true,
     },
     Recipe {
         tool: "uv",
@@ -89,6 +99,7 @@ pub const RECIPES: &[Recipe] = &[
         output_dir: ".venv",
         prepare: Prepare::RelocatableVenv,
         after_mount: AfterMount::RelinkInterpreter,
+        workspaces: false,
     },
 ];
 
@@ -180,6 +191,8 @@ pub fn cache_key(
         }
         let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let mut hasher = blake3::Hasher::new();
+        hasher.update(KEY_SCHEMA.as_bytes());
+        hasher.update(&[0]);
         hasher.update(name.as_bytes());
         hasher.update(&[0]);
         hasher.update(&bytes);

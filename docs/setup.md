@@ -43,9 +43,12 @@ cd my-cache
 bun install
 bun run deploy
 
+# Generate the cache token once and save it in your password manager: every machine uses it.
 TOKEN=$(openssl rand -hex 32)
 cf workers secrets update CLOUDCACHE_TOKEN --worker my-cache --type secret_text --text "$TOKEN"
 ```
+
+Never print the token. Keep `$TOKEN` in the same shell for step 3, or save it in a password manager.
 
 ### Team / internal instance behind Cloudflare Access
 
@@ -87,6 +90,9 @@ cloudcache config set \
   --max-cache-mb 51200
 ```
 
+On another machine, run only this command with the saved token. Generating a new token replaces
+the Worker's secret and disconnects every machine already set up.
+
 ### Team / Cloudflare Access
 
 ```sh
@@ -115,7 +121,8 @@ Now install dependencies normally. The shims intercept installs that follow the 
 - **Hit:** lazily mounts the cached directory via the shared background daemon in under 2s without running the tool. For uv, CloudCache then points the venv at your local Python.
 - **Miss:** runs the real install once, packs + zstd-compresses the directory, and pushes it to R2 for every other worktree, machine, and teammate.
 
-The cache key covers the lockfile and the runtime (Node ABI, or Python version and platform), so a tree built for one runtime is never served to another.
+Workspaces work too: members' own `node_modules` directories are cached with the root tree and
+restored on a hit. The cache key covers the lockfile and the runtime (Node ABI, or Python version and platform), so a tree built for one runtime is never served to another.
 
 ## 5. Dashboard and retention
 
