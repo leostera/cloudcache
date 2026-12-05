@@ -1,0 +1,26 @@
+{
+  "name": "@cloudcache/site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "typecheck": "tsc --noEmit",
+    "deploy": "cf deploy"
+  },
+  "dependencies": {
+    "@fontsource/leckerli-one": "^5.3.0",
+    "cloudcache": "workspace:*",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "rc",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "cf": "^1.0.0-rc.7",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.1"
+  }
+}

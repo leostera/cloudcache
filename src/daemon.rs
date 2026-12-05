@@ -400,6 +400,80 @@ pub async fn send_request(sock: &Path, req: &DaemonReq) -> Result<DaemonResp> {
     Ok(resp)
 }
 
+pub fn doctor(fix: bool) -> Result<()> {
+    let cfg_path = Config::default_path()?;
+    let cfg = Config::load()?;
+    println!("config: {}", cfg_path.display());
+    println!(
+        "  remote: {}",
+        cfg.remote.as_deref().unwrap_or("<unset>")
+    );
+    println!(
+        "  auth:   {}",
+        if cfg.resolved_token().is_some() {
+            "bearer token"
+        } else if cfg.access_app.is_some() {
+            "cloudflare access"
+        } else {
+            "<unset>"
+        }
+    );
+
+    let sock = socket_path()?;
+    let sock_exists = sock.exists();
+    let sock_live = sock_exists && std::os::unix::net::UnixStream::connect(&sock).is_ok();
+    println!(
+        "daemon socket: {} ({})",
+        sock.display(),
+        if sock_live {
+            "running"
+        } else if sock_exists {
+            "STALE"
+        } else {
+            "not running"
+        }
+    );
+    if sock_exists && !sock_live && fix {
+        let _ = std::fs::remove_file(&sock);
+        println!("  fixed: removed stale socket {}", sock.display());
+    }
+
+    // Inspect OS mounts for loopback NFSv3 (127.0.0.1:/) or FUSE (cloudcache).
+    let out = Command::new("mount").output().context("run `mount`")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut found_mounts = Vec::new();
+    for line in text.lines() {
+        if (line.starts_with("127.0.0.1:/ on ") || line.starts_with("cloudcache on "))
+            && let Some(rest) = line.split(" on ").nth(1)
+            && let Some(mp) = rest.split(" (").next()
+        {
+            found_mounts.push(PathBuf::from(mp));
+        }
+    }
+
+    if found_mounts.is_empty() {
+        println!("os mounts: none");
+    } else {
+        println!("os mounts ({}):", found_mounts.len());
+        for mp in &found_mounts {
+            let stale = !sock_live;
+            println!(
+                "  {} ({})",
+                mp.display(),
+                if stale { "ORPHANED" } else { "active" }
+            );
+            if stale && fix {
+                let _ = crate::mount::unmount_path(mp);
+                println!("    fixed: unmounted {}", mp.display());
+            }
+        }
+        if !sock_live && !fix {
+            println!("hint: run `cloudcache doctor --fix` to clean orphaned mounts and stale sockets.");
+        }
+    }
+    Ok(())
+}
+
 /// Ensure the background daemon is running; spawns it detached if needed and waits for `Ping`.
 pub async fn ensure_daemon_running() -> Result<PathBuf> {
     let sock = socket_path()?;

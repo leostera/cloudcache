@@ -1,7 +1,10 @@
 /target
 /dist
 /packages/*/dist
+/sites/*/dist
 /node_modules
 /packages/*/node_modules
+/sites/*/node_modules
 /.cloudflare
 /packages/*/.cloudflare
+/sites/*/.cloudflare

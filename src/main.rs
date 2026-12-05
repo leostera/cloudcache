@@ -98,6 +98,12 @@ enum Cmd {
     },
     /// Stop the background daemon and cleanly unmount all active mounts.
     Stop,
+    /// Check config, daemon socket, and OS mounts (pass --fix to clean stale/orphaned mounts).
+    Doctor {
+        /// Automatically clean stale sockets and orphaned mounts.
+        #[arg(long, default_value_t = false)]
+        fix: bool,
+    },
     /// Lockfile-keyed install sync: mounts prebuilt node_modules on hit, or installs + pushes on miss.
     Sync {
         /// Package manager tool ("pnpm", "bun", or "npm").
@@ -351,6 +357,9 @@ async fn main() -> Result<()> {
                 DaemonResp::Err { error } => bail!("{error}"),
                 other => bail!("unexpected daemon response: {other:?}"),
             }
+        }
+        Cmd::Doctor { fix } => {
+            cloudcache::daemon::doctor(fix)?;
         }
         Cmd::Sync {
             tool,

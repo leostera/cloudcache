@@ -2,6 +2,12 @@
 name = "cloudcache-core"
 version = "0.1.0"
 edition = "2024"
+description = "I/O-free concurrency core (LRU pinning, async singleflight, BLAKE3 hashes) for cloudcache"
+license = "MIT"
+repository = "https://github.com/leostera/cloudcache"
+homepage = "https://cloudcache.leostera.dev"
+keywords = ["cache", "lru", "singleflight", "loom"]
+categories = ["caching", "concurrency"]
 
 [dependencies]
 anyhow = "1"

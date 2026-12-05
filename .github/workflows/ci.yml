@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install Linux FUSE headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev pkg-config
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build release
+        run: cargo build --release
+      - name: Loom concurrency checks
+        env:
+          RUSTFLAGS: --cfg loom
+        run: cargo test -p cloudcache-core --lib
+
+  js-and-spock:
+    name: TypeScript, Spock, Z3 & Conformance
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+      - name: Install Z3
+        run: brew install z3
+      - name: Install JS deps
+        run: bun install --frozen-lockfile
+      - name: Build Rust release binary
+        run: cargo build --release
+      - name: Run full verification suite
+        run: bun run check

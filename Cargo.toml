@@ -5,13 +5,20 @@ members = [".", "crates/cloudcache-core"]
 name = "cloudcache"
 version = "0.1.0"
 edition = "2024"
+description = "Content-addressed lazy dependency & build cache over NFSv3/FUSE backed by Cloudflare R2"
+license = "MIT"
+repository = "https://github.com/leostera/cloudcache"
+homepage = "https://cloudcache.leostera.dev"
+readme = "README.md"
+keywords = ["cache", "cloudflare", "r2", "vfs", "build"]
+categories = ["command-line-utilities", "development-tools", "filesystem"]
 
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
-cloudcache-core = { path = "crates/cloudcache-core" }
+cloudcache-core = { version = "0.1.0", path = "crates/cloudcache-core" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

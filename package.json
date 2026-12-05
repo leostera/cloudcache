@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "sites/*"
   ],
   "scripts": {
     "pkg:build": "bun run --cwd packages/cloudcache build",
@@ -12,7 +13,8 @@
     "test:conformance": "vitest run",
     "test:loom": "RUSTFLAGS='--cfg loom' cargo gc test -p cloudcache-core --lib",
     "worker:build": "bun run --cwd packages/cloudcache worker:build",
-    "check": "bun run pkg:build && bun run specs:check && bun run specs:prove && bun run worker:build && bun run test:loom && bun run test:conformance"
+    "site:build": "bun run --cwd sites/cloudcache.leostera.dev build",
+    "check": "bun run pkg:build && bun run specs:check && bun run specs:prove && bun run worker:build && bun run site:build && bun run test:loom && bun run test:conformance"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "rc",
