@@ -194,18 +194,31 @@ it is what lets a normal push make progress while the collector runs.
 
 ### Migration of existing buckets
 
-A new ledger is *incomplete* until it has indexed the bucket. While incomplete, the alarm lists
+A new ledger records when it was created. On an empty bucket it is complete at once. Otherwise it
+is *incomplete* until it has indexed the bucket. While incomplete, the alarm lists
 `b/` and `m/` in pages of 1,000 (resuming from a cursor in `meta`), records blobs as `live`, and
 decodes each manifest into a root with its refs. Requests during indexing fall back to R2: `/has`
-and `publish` `HEAD` unknown blobs and record them, `use` `HEAD`s unknown manifests. Collection
+and `publish` `HEAD` unknown blobs and record them, `use` `HEAD`s unknown manifests and accepts only those uploaded before the ledger was created
+(anything newer went through `publish`, so a rejected publish never becomes visible). Collection
 never runs while incomplete.
 
 ### Dashboard and auth
 
-`GET /` renders server-side HTML from `ledger.stats()`; there is no client JavaScript. `/` now
-requires the same auth as `/api/*`. With token auth, the Worker also accepts
-`Authorization: Basic` with the token as the password and answers unauthenticated browsers with a
-`Basic` challenge, so the dashboard works without extensions. `/api/health` stays public.
+The Worker routes with Hono. `GET /` server-renders a React dashboard (`src/ui/Dashboard.tsx`)
+from `ledger.stats()` with ui-sdk parts (Tabs, Meter, Segmented Control, Input, Button) and
+hydrates it in the browser, so the tabs, the tree filter, and "Collect now" work without a page
+reload. The hydration bundle and stylesheet (ui-sdk's `web.css` plus ours) are built into the
+package as strings (`scripts/build-ui.mjs`) and served from `/_ui/app-<hash>.{js,css}` with
+immutable caching, so a scaffolded instance needs no static-assets binding.
+
+- `/` requires the same auth as `/api/*`. With token auth, the Worker also accepts
+  `Authorization: Basic` with the token as the password, and answers unauthenticated requests to
+  `/` and `/bazel/*` with a `Basic` challenge, so a browser prompts for it. `/api/health` and the
+  static `/_ui/*` assets stay public.
+- `GET /api/stats` returns the same data as JSON for monitoring.
+- `POST /api/admin/collect` finishes indexing and runs a collection now. Admin requests must carry
+  `x-cloudcache-request: 1`; browsers cannot add that header cross-site without a CORS preflight,
+  so automatically attached Basic credentials cannot be used for cross-site request forgery.
 
 ### Load
 

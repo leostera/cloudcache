@@ -96,12 +96,51 @@ cloudcache shim install
 export PATH="$HOME/.cloudcache/shims:$PATH"
 ```
 
-Now run `pnpm install` or `bun install` normally:
+Now install dependencies normally. The shims intercept installs that follow the lockfile exactly:
 
-- **Hit** (matching `HEAD /api/m/<tool>-<os>-<arch>-<lockhash>`): lazily mounts `./node_modules` via the shared background daemon in <2s without running the package manager.
-- **Miss:** runs the real install once, packs + zstd-compresses `./node_modules`, and pushes it to R2 for every other worktree, machine, and teammate.
+| Tool | Command | Lockfile | Cached directory |
+| --- | --- | --- | --- |
+| pnpm | `pnpm install` (`--frozen-lockfile`) | `pnpm-lock.yaml` | `node_modules` |
+| bun | `bun install` (`--frozen-lockfile`) | `bun.lock` / `bun.lockb` | `node_modules` |
+| npm | `npm ci` / `npm install` | `package-lock.json` | `node_modules` |
+| uv | `uv sync` (`--frozen` / `--locked`) | `uv.lock` | `.venv` |
 
-## 5. Inspect & troubleshoot
+- **Hit:** lazily mounts the cached directory via the shared background daemon in under 2s without running the tool. For uv, CloudCache then points the venv at your local Python.
+- **Miss:** runs the real install once, packs + zstd-compresses the directory, and pushes it to R2 for every other worktree, machine, and teammate.
+
+The cache key covers the lockfile and the runtime (Node ABI, or Python version and platform), so a tree built for one runtime is never served to another.
+
+## 5. Dashboard and retention
+
+Open the instance's root URL (e.g. `https://cache.example.com/`) to see storage by tool and tree,
+hit rates, and collection runs. Behind Cloudflare Access you are already signed in; with token
+auth the browser asks for a password, which is the token (any username).
+
+Trees unused for 30 days are deleted automatically, together with blobs no remaining tree uses.
+To change that, set options in the backend's `cloudflare.config.ts` and redeploy:
+
+```ts
+worker: cloudcache({
+  // ...
+  retentionDays: 14,   // default 30
+  maxStorageGb: 200,   // optional: least recently used trees go first past this
+}),
+```
+
+## 6. Optional: Bazel remote cache
+
+The same backend is a Bazel HTTP remote cache. Add to `.bazelrc`:
+
+```sh
+build --remote_cache=https://cache.example.com/bazel
+build --remote_header=Authorization=Bearer <token>   # token auth
+build --remote_download_minimal
+```
+
+Behind Cloudflare Access, use a service token instead:
+`--remote_header=CF-Access-Client-Id=<id> --remote_header=CF-Access-Client-Secret=<secret>`.
+
+## 7. Inspect & troubleshoot
 
 - `cloudcache status` — show active mounts, local LRU usage, and hit/miss counts.
 - `cloudcache doctor --fix` — detect and clean up stale sockets or orphaned mounts after a crash/reboot.

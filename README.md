@@ -38,9 +38,11 @@ cloudcache shim install
 export PATH="$HOME/.cloudcache/shims:$PATH"
 ```
 
-Now run `pnpm install` or `bun install` normally:
-- **Miss:** runs the real install once, packs + zstd-compresses `node_modules`, and pushes it to R2 keyed by lockfile hash.
-- **Hit** (another worktree, laptop, or teammate): lazily mounts `node_modules` in <2s without running `pnpm install`.
+Now run `pnpm install`, `bun install`, `npm ci`, or `uv sync` normally:
+- **Miss:** runs the real install once, packs + zstd-compresses `node_modules` (or `.venv`), and pushes it to R2 keyed by lockfile and runtime.
+- **Hit** (another worktree, laptop, or teammate): lazily mounts it in <2s without running the install.
+
+Open your instance's root URL for a dashboard of storage by tool and tree, hit rates, and collection runs. Trees unused for 30 days expire automatically (`retentionDays`, `maxStorageGb`), and the same backend works as a Bazel remote cache (`--remote_cache=https://cloudcache.example.com/bazel`).
 
 Inspect active mounts and cache residency with `cloudcache status`, or clean up stale mounts after a reboot with `cloudcache doctor --fix`.
 
@@ -58,11 +60,11 @@ Measured against a live Cloudflare Worker + R2 bucket (WEUR) from an Apple Silic
 
 `cloudcache` is verified across three complementary layers (run all with `bun run check`):
 
-- **Spock + Z3/cvc5 (`specs/`):** 14 state-machine models and 5 inductive SMT proofs (179 obligations) covering publish ordering, LRU pinning & durability, copy-on-write isolation, BLAKE3 integrity, and fail-closed API auth.
+- **Spock + Z3/cvc5 (`specs/`):** 17 state-machine models and 6 inductive SMT proofs (215 obligations) covering publish ordering, LRU pinning & durability, copy-on-write isolation, BLAKE3 integrity, and fail-closed API auth.
 - **Loom (`crates/cloudcache-core/`):** Exhaustive thread & future interleaving checks with Loom-instrumented `tokio::sync` (`RUSTFLAGS="--cfg loom" cargo test -p cloudcache-core --lib`).
 - **Runtime conformance (`tests/`):** End-to-end `vitest-spock` suite running the real Worker in Miniflare (real R2) and the real Rust binary over real OS mounts.
 
-See [docs/setup.md](docs/setup.md) for the full onboarding guide (also served at `https://cloudcache.leostera.dev/setup.md`; `https://cloudcache.leostera.dev/llms.txt` describes the project for LLMs) and [RFD 0001](docs/rfds/RFD0001-cloudcache.md) for the architecture, wire format (`CCFS0003`), and tradeoffs.
+See [docs/setup.md](docs/setup.md) for the full onboarding guide (also served at `https://cloudcache.leostera.dev/setup.md`; `https://cloudcache.leostera.dev/llms.txt` describes the project for LLMs) and [RFD 0001](docs/rfds/RFD0001-cloudcache.md) for the architecture, wire format (`CCFS0003`), and tradeoffs. [RFD 0002](docs/rfds/RFD0002-tool-recipes.md) covers tool recipes, [RFD 0003](docs/rfds/RFD0003-ledger-retention-and-dashboard.md) retention and the dashboard, and [RFD 0004](docs/rfds/RFD0004-bazel-remote-cache.md) the Bazel cache.
 
 ## License
 

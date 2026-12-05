@@ -23,3 +23,10 @@ Then point each machine at your instance once:
 ```sh
 cloudcache config set --remote https://<your-worker-url>/api --token "$TOKEN"
 ```
+
+Your instance also serves:
+
+- a dashboard on `/` with storage by tool and tree, hit rates, and collection runs;
+- a Bazel HTTP remote cache on `/bazel` (`--remote_cache=https://<your-worker-url>/bazel`).
+
+Unused trees expire after 30 days; set `retentionDays` and `maxStorageGb` in `cloudflare.config.ts`.

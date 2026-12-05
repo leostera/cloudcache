@@ -1,8 +1,8 @@
 # CloudCache
 
-> CloudCache is a content-addressed lazy dependency cache backed by Cloudflare Workers and R2. It mounts dependency trees such as `node_modules` over rootless NFSv3 (macOS) or FUSE (Linux), fetching only the 3–9% of files your tools actually open, while keeping local SSD usage under a hard LRU cap. A 194,000-file `node_modules` mounts in about 2 seconds instead of a 90-second install.
+> CloudCache is a content-addressed lazy dependency cache backed by Cloudflare Workers and R2. It mounts dependency trees such as `node_modules` and Python `.venv`s over rootless NFSv3 (macOS) or FUSE (Linux), fetching only the 3–9% of files your tools actually open, while keeping local SSD usage under a hard LRU cap. A 194,000-file `node_modules` mounts in about 2 seconds instead of a 90-second install. The same backend is a Bazel remote cache.
 
-Each user or team deploys their own backend (a Worker plus an R2 bucket) to their own Cloudflare account with the `cf` CLI. Machines point the `cloudcache` CLI at it, and transparent shims make `pnpm install` and `bun install` mount a cached tree on a hit, or run the real install and push it to R2 on a miss.
+Each user or team deploys their own backend (a Worker, an R2 bucket, and a Durable Object that tracks usage) to their own Cloudflare account with the `cf` CLI. Machines point the `cloudcache` CLI at it, and transparent shims make `pnpm install`, `bun install`, `npm ci`, and `uv sync` mount a cached tree on a hit, or run the real install and push it to R2 on a miss. Unused trees expire after 30 days by default, and the backend serves a dashboard of storage and hit rates at its root URL.
 
 To set someone up, fetch the setup guide below and follow it. It starts by asking whether the cache is for the user alone (Bearer token) or for their team (Cloudflare Access).
 
@@ -14,6 +14,9 @@ To set someone up, fetch the setup guide below and follow it. It starts by askin
 
 - [README](https://github.com/leostera/cloudcache/blob/main/README.md): overview, quick start, benchmarks, and verification approach
 - [RFD 0001: CloudCache](https://github.com/leostera/cloudcache/blob/main/docs/rfds/RFD0001-cloudcache.md): architecture, the `CCFS0003` wire format, and tradeoffs
+- [RFD 0002: Tool recipes](https://github.com/leostera/cloudcache/blob/main/docs/rfds/RFD0002-tool-recipes.md): supported tools (pnpm, bun, npm, uv) and how cache keys are computed
+- [RFD 0003: Usage ledger, retention, and dashboard](https://github.com/leostera/cloudcache/blob/main/docs/rfds/RFD0003-ledger-retention-and-dashboard.md): how unused trees expire without breaking live ones
+- [RFD 0004: Bazel remote cache](https://github.com/leostera/cloudcache/blob/main/docs/rfds/RFD0004-bazel-remote-cache.md): using an instance as Bazel's `--remote_cache`
 
 ## Packages
 

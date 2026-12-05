@@ -25,6 +25,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build release
         run: cargo build --release
+      - name: Unit tests
+        run: cargo test -p cloudcache --lib
       - name: Loom concurrency checks
         env:
           RUSTFLAGS: --cfg loom
@@ -37,6 +39,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: oven-sh/setup-bun@v2
+      - uses: astral-sh/setup-uv@v6
       - name: Install Z3
         run: brew install z3
       - name: Install JS deps

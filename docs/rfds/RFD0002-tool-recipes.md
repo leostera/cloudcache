@@ -83,9 +83,15 @@ pub const RECIPES: &[Recipe] = &[PNPM, BUN, NPM, UV];
 
 Changing the key invalidates every existing tree once; old trees expire under RFD0003.
 
+If a hit cannot be used (the mount fails, or the fixup fails), the mount is undone and the
+install runs for real. A venv that already exists and was not created relocatable is used but not
+published.
+
 ## Drawbacks
 
 - Probes add one short subprocess per install.
+- On Linux the FUSE layer does not implement `symlink` or `rename` yet, so the `uv` fixup fails
+  there and every `uv` hit falls back to a real install. macOS (NFSv3) supports both.
 - The `uv` fixup depends on `uv venv --allow-existing` keeping installed packages, which is uv's
   documented behaviour but not something CloudCache controls.
 
