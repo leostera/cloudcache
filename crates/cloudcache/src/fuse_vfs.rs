@@ -368,7 +368,7 @@ impl Filesystem for CloudCacheFuse {
             }
         };
         let off = offset.max(0) as u64;
-        let Ok(file) = OpenOptions::new().write(true).create(true).open(&dst) else {
+        let Ok(file) = OpenOptions::new().write(true).create(true).truncate(false).open(&dst) else {
             reply.error(libc::EIO);
             return;
         };
