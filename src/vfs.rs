@@ -16,7 +16,7 @@ use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use parking_lot::{Mutex, RwLock};
 
 use crate::blob_store::{BlobStore, read_exact_slice, read_file_range};
-use crate::manifest::{BlobHash, EntryKind, Manifest, ManifestEntry};
+use crate::manifest::{BlobEncoding, BlobHash, EntryKind, Manifest, ManifestEntry};
 
 #[derive(Default)]
 pub struct FsStats {
@@ -64,6 +64,7 @@ impl FsStats {
 enum FileBacking {
     Blob {
         blob_hash: BlobHash,
+        encoding: BlobEncoding,
         blob_offset: u64,
         size: u64,
     },
@@ -122,6 +123,7 @@ impl CloudCacheFs {
                 },
                 EntryKind::File {
                     blob_hash,
+                    encoding,
                     blob_offset,
                     size,
                 } => {
@@ -129,6 +131,7 @@ impl CloudCacheFs {
                     logical_bytes += *size;
                     InodeKind::File(FileBacking::Blob {
                         blob_hash: *blob_hash,
+                        encoding: *encoding,
                         blob_offset: *blob_offset,
                         size: *size,
                     })
@@ -221,10 +224,12 @@ impl CloudCacheFs {
                 }
                 InodeKind::File(FileBacking::Blob {
                     blob_hash,
+                    encoding,
                     blob_offset,
                     size,
                 }) => EntryKind::File {
                     blob_hash: *blob_hash,
+                    encoding: *encoding,
                     blob_offset: *blob_offset,
                     size: *size,
                 },
@@ -232,6 +237,7 @@ impl CloudCacheFs {
                     let (blob_hash, size) = committed[&id];
                     EntryKind::File {
                         blob_hash,
+                        encoding: BlobEncoding::Raw,
                         blob_offset: 0,
                         size,
                     }
@@ -290,14 +296,15 @@ impl CloudCacheFs {
                 InodeKind::File(FileBacking::Dirty { path, .. }) => return Ok(path.clone()),
                 InodeKind::File(FileBacking::Blob {
                     blob_hash,
+                    encoding,
                     blob_offset,
                     size,
-                }) => (*blob_hash, *blob_offset, *size),
+                }) => (*blob_hash, *encoding, *blob_offset, *size),
                 _ => return Err(nfsstat3::NFS3ERR_ISDIR),
             }
         };
 
-        let (blob_hash, blob_offset, size) = existing;
+        let (blob_hash, encoding, blob_offset, size) = existing;
         let dst = self.dirty_path(id);
         if size == 0 {
             tokio::fs::write(&dst, &[])
@@ -306,7 +313,7 @@ impl CloudCacheFs {
         } else {
             let src = self
                 .blobs
-                .ensure_local(blob_hash)
+                .ensure_local(blob_hash, encoding)
                 .await
                 .map_err(|_| nfsstat3::NFS3ERR_IO)?;
             if blob_offset == 0 && tokio::fs::metadata(&src).await.map(|m| m.len()).unwrap_or(0) == size {
@@ -429,6 +436,7 @@ impl NFSFileSystem for CloudCacheFs {
         match backing {
             FileBacking::Blob {
                 blob_hash,
+                encoding,
                 blob_offset,
                 size,
             } => {
@@ -437,7 +445,7 @@ impl NFSFileSystem for CloudCacheFs {
                 }
                 let data = self
                     .blobs
-                    .read_slice(blob_hash, blob_offset, size, offset, count)
+                    .read_slice(blob_hash, encoding, blob_offset, size, offset, count)
                     .await
                     .map_err(|e| {
                         eprintln!("read error for blob {blob_hash:?}: {e:#}");

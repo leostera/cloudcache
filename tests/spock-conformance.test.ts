@@ -489,7 +489,9 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
 
       const storeDir = join(dir, "store");
       const manifestPath = join(dir, "lru.ccfs");
-      expect((await runCloudCache(["ingest", srcDir, "--store", storeDir, "--manifest", manifestPath])).status).toBe(0);
+      expect(
+        (await runCloudCache(["ingest", srcDir, "--store", storeDir, "--manifest", manifestPath, "--no-compress"])).status,
+      ).toBe(0);
 
       const hashes = await listBlobHashes(storeDir);
       expect(hashes).toHaveLength(3);
@@ -670,6 +672,60 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       ).toBe(200);
     } finally {
       await acc.mf.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("zstd pack compression shrinks wire bytes >10x while serving exact bytes over NFSv3", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cc-spock-zstd-"));
+    const { mf, apiUrl } = await startWorkerMiniflare(dir);
+    try {
+      const srcDir = join(dir, "node_modules");
+      await mkdir(join(srcDir, "big-js-pkg"), { recursive: true });
+      const jsSource = `// repeated JS bundle fixture\n${"export const answer = 42;\n".repeat(20_000)}`;
+      await writeFile(join(srcDir, "big-js-pkg", "bundle.js"), jsSource);
+
+      const storeDir = join(dir, "store");
+      const manifestPath = join(dir, "zstd.ccfs");
+      const ingest = await runCloudCache(["ingest", srcDir, "--store", storeDir, "--manifest", manifestPath]);
+      expect(ingest.status, ingest.stderr).toBe(0);
+
+      const [packHash] = await listBlobHashes(storeDir);
+      const wireBytes = await readFile(blobPath(storeDir, packHash));
+      // 520 KB of repetitive JS compresses to < 1 KB with zstd!
+      expect(wireBytes.length).toBeLessThan(jsSource.length / 20);
+      // Wire hash matches BLAKE3 of compressed bytes (Worker verifies without decompressing).
+      expect(bytesToHex(blake3(wireBytes))).toBe(packHash);
+
+      const push = await runCloudCache(
+        ["push", "--manifest", manifestPath, "--store", storeDir, "--remote", apiUrl, "--name", "zstd-tree"],
+        { CLOUDCACHE_TOKEN: TEST_TOKEN },
+      );
+      expect(push.status, push.stderr).toBe(0);
+
+      const cacheDir = join(dir, "cache");
+      const mntDir = join(dir, "mnt");
+      const run = await runCloudCache(
+        [
+          "run",
+          "--manifest-name",
+          "zstd-tree",
+          "--cache",
+          cacheDir,
+          "--remote",
+          apiUrl,
+          "--mount",
+          mntDir,
+          "--",
+          "cat",
+          join(mntDir, "big-js-pkg/bundle.js"),
+        ],
+        { CLOUDCACHE_TOKEN: TEST_TOKEN },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout).toBe(jsSource);
+    } finally {
+      await mf.dispose();
       await rm(dir, { recursive: true, force: true });
     }
   });

@@ -74,6 +74,9 @@ enum Cmd {
         /// Disable package-aligned packing (store every file as its own blob).
         #[arg(long, default_value_t = false)]
         no_pack: bool,
+        /// Disable zstd compression on packs and blobs.
+        #[arg(long, default_value_t = false)]
+        no_compress: bool,
     },
     /// Upload missing blobs from a manifest + local CAS store to a Cloudflare Worker remote.
     Push {
@@ -210,15 +213,17 @@ async fn main() -> Result<()> {
             store,
             manifest,
             no_pack,
+            no_compress,
         } => {
             let t0 = Instant::now();
-            let r = ingest_dir(&source, &store, &manifest, !no_pack)?;
+            let r = ingest_dir(&source, &store, &manifest, !no_pack, !no_compress)?;
             let elapsed = t0.elapsed();
             println!(
-                "ingested {} in {:.2}s (pack={})",
+                "ingested {} in {:.2}s (pack={}, zstd={})",
                 source.display(),
                 elapsed.as_secs_f64(),
-                !no_pack
+                !no_pack,
+                !no_compress
             );
             println!(
                 "  entries:  {} dirs, {} files, {} symlinks",
@@ -230,10 +235,12 @@ async fn main() -> Result<()> {
                 r.logical_bytes
             );
             println!(
-                "  objects:  {} total ({} packs, {} standalone), {:.1} MiB ({:.1}% of logical)",
+                "  objects:  {} total ({} packs, {} standalone, {} zstd), {:.1} MiB raw -> {:.1} MiB wire ({:.1}% of logical)",
                 r.unique_blobs_in_tree,
                 r.pack_count,
                 r.standalone_count,
+                r.compressed_blobs,
+                mib(r.unique_raw_bytes_in_tree),
                 mib(r.unique_bytes_in_tree),
                 pct(r.unique_bytes_in_tree, r.logical_bytes)
             );

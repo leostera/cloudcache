@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use walkdir::WalkDir;
 
-const MAGIC: &[u8; 8] = b"CCFS0002";
+const MAGIC: &[u8; 8] = b"CCFS0003";
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const ZSTD_LEVEL: i32 = 3;
+/// Skip compression on tiny payloads where the zstd frame header adds overhead.
+const COMPRESS_MIN_BYTES: usize = 256;
 
 /// Files larger than this stay standalone blobs (so reading a package's package.json
 /// never downloads a 130 MiB native binary like workerd).
 const PACK_FILE_MAX_BYTES: u64 = 2 * 1024 * 1024;
-/// Maximum assembled size of a single package pack blob.
+/// Maximum assembled uncompressed size of a single package pack blob.
 const PACK_TARGET_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,12 +53,31 @@ impl std::fmt::Debug for BlobHash {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BlobEncoding {
+    Raw = 0,
+    Zstd = 1,
+}
+
+impl BlobEncoding {
+    fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Raw),
+            1 => Ok(Self::Zstd),
+            other => bail!("unknown blob encoding tag {other}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum EntryKind {
     Dir,
-    /// File bytes live at `[blob_offset .. blob_offset + size]` inside `b/<blob_hash>`.
+    /// File bytes live at `[blob_offset .. blob_offset + size]` inside the (decompressed if Zstd)
+    /// content of `b/<blob_hash>`. `blob_hash` is ALWAYS `blake3(wire_bytes)` stored in R2.
     File {
         blob_hash: BlobHash,
+        encoding: BlobEncoding,
         blob_offset: u64,
         size: u64,
     },
@@ -85,9 +108,11 @@ pub struct IngestReport {
     pub symlink_count: u64,
     pub logical_bytes: u64,
     pub unique_blobs_in_tree: u64,
+    pub unique_raw_bytes_in_tree: u64,
     pub unique_bytes_in_tree: u64,
     pub pack_count: u64,
     pub standalone_count: u64,
+    pub compressed_blobs: u64,
     pub new_blobs_written: u64,
     pub new_bytes_written: u64,
     pub manifest_bytes: u64,
@@ -96,6 +121,19 @@ pub struct IngestReport {
 pub fn blob_path(store_dir: &Path, hash: &BlobHash) -> PathBuf {
     let hex = hash.to_hex();
     store_dir.join(&hex[0..2]).join(&hex[2..4]).join(&hex)
+}
+
+/// Compress `raw` with zstd when enabled and it shrinks the payload by at least 8%.
+fn maybe_compress(raw: &[u8], compress: bool) -> Result<(Vec<u8>, BlobEncoding)> {
+    if !compress || raw.len() < COMPRESS_MIN_BYTES {
+        return Ok((raw.to_vec(), BlobEncoding::Raw));
+    }
+    let compressed = zstd::bulk::compress(raw, ZSTD_LEVEL)?;
+    if compressed.len() * 100 < raw.len() * 92 {
+        Ok((compressed, BlobEncoding::Zstd))
+    } else {
+        Ok((raw.to_vec(), BlobEncoding::Raw))
+    }
 }
 
 /// Derive a deterministic package grouping key from a path relative to the tree root.
@@ -133,6 +171,7 @@ pub fn ingest_dir(
     blob_store_dir: &Path,
     manifest_out: &Path,
     pack_small_files: bool,
+    compress: bool,
 ) -> Result<IngestReport> {
     fs::create_dir_all(blob_store_dir)?;
     if let Some(parent) = manifest_out.parent() {
@@ -168,9 +207,11 @@ pub fn ingest_dir(
         symlink_count: 0,
         logical_bytes: 0,
         unique_blobs_in_tree: 0,
+        unique_raw_bytes_in_tree: 0,
         unique_bytes_in_tree: 0,
         pack_count: 0,
         standalone_count: 0,
+        compressed_blobs: 0,
         new_blobs_written: 0,
         new_bytes_written: 0,
         manifest_bytes: 0,
@@ -215,6 +256,7 @@ pub fn ingest_dir(
             if size == 0 {
                 EntryKind::File {
                     blob_hash: BlobHash::EMPTY,
+                    encoding: BlobEncoding::Raw,
                     blob_offset: 0,
                     size: 0,
                 }
@@ -230,29 +272,17 @@ pub fn ingest_dir(
                 // Placeholder patched once its package pack is finalized.
                 EntryKind::File {
                     blob_hash: BlobHash::EMPTY,
+                    encoding: BlobEncoding::Raw,
                     blob_offset: 0,
                     size,
                 }
             } else {
-                let hash = hash_file(path, &mut buf)?;
-                if seen_blobs.insert(hash) {
-                    report.unique_blobs_in_tree += 1;
-                    report.unique_bytes_in_tree += size;
-                    report.standalone_count += 1;
-                    let dest = blob_path(blob_store_dir, &hash);
-                    if !dest.exists() {
-                        if let Some(p) = dest.parent() {
-                            fs::create_dir_all(p)?;
-                        }
-                        let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
-                        fs::copy(path, &tmp)?;
-                        fs::rename(&tmp, &dest)?;
-                        report.new_blobs_written += 1;
-                        report.new_bytes_written += size;
-                    }
-                }
+                let (hash, encoding, stored_size) =
+                    ingest_standalone_file(path, size, blob_store_dir, compress, &mut buf, &mut seen_blobs, &mut report)?;
+                let _ = stored_size;
                 EntryKind::File {
                     blob_hash: hash,
+                    encoding,
                     blob_offset: 0,
                     size,
                 }
@@ -290,27 +320,34 @@ pub fn ingest_dir(
             if pack_members.is_empty() {
                 return Ok(());
             }
-            let pack_hash = BlobHash(*blake3::hash(pack_bytes).as_bytes());
-            let pack_size = pack_bytes.len() as u64;
+            let raw_size = pack_bytes.len() as u64;
+            let (wire_bytes, encoding) = maybe_compress(pack_bytes, compress)?;
+            let pack_hash = BlobHash(*blake3::hash(&wire_bytes).as_bytes());
+            let wire_size = wire_bytes.len() as u64;
             if seen_blobs.insert(pack_hash) {
                 report.unique_blobs_in_tree += 1;
-                report.unique_bytes_in_tree += pack_size;
+                report.unique_raw_bytes_in_tree += raw_size;
+                report.unique_bytes_in_tree += wire_size;
                 report.pack_count += 1;
+                if encoding == BlobEncoding::Zstd {
+                    report.compressed_blobs += 1;
+                }
                 let dest = blob_path(blob_store_dir, &pack_hash);
                 if !dest.exists() {
                     if let Some(p) = dest.parent() {
                         fs::create_dir_all(p)?;
                     }
                     let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
-                    fs::write(&tmp, &*pack_bytes)?;
+                    fs::write(&tmp, &wire_bytes)?;
                     fs::rename(&tmp, &dest)?;
                     report.new_blobs_written += 1;
-                    report.new_bytes_written += pack_size;
+                    report.new_bytes_written += wire_size;
                 }
             }
             for (idx, offset, size) in pack_members.drain(..) {
                 entries[idx].kind = EntryKind::File {
                     blob_hash: pack_hash,
+                    encoding,
                     blob_offset: offset,
                     size,
                 };
@@ -362,6 +399,123 @@ pub fn ingest_dir(
     Ok(report)
 }
 
+fn ingest_standalone_file(
+    path: &Path,
+    size: u64,
+    blob_store_dir: &Path,
+    compress: bool,
+    buf: &mut [u8],
+    seen_blobs: &mut HashSet<BlobHash>,
+    report: &mut IngestReport,
+) -> Result<(BlobHash, BlobEncoding, u64)> {
+    if !compress || (size as usize) < COMPRESS_MIN_BYTES {
+        let hash = hash_file(path, buf)?;
+        if seen_blobs.insert(hash) {
+            report.unique_blobs_in_tree += 1;
+            report.unique_raw_bytes_in_tree += size;
+            report.unique_bytes_in_tree += size;
+            report.standalone_count += 1;
+            let dest = blob_path(blob_store_dir, &hash);
+            if !dest.exists() {
+                if let Some(p) = dest.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+                fs::copy(path, &tmp)?;
+                fs::rename(&tmp, &dest)?;
+                report.new_blobs_written += 1;
+                report.new_bytes_written += size;
+            }
+        }
+        return Ok((hash, BlobEncoding::Raw, size));
+    }
+
+    // Stream-compress to a temp file while hashing the compressed bytes so large binaries
+    // (e.g. 130 MiB workerd) don't blow memory and only store zstd if it saves >= 8%.
+    let tmp_zst = blob_store_dir.join(format!(
+        "zst.tmp.{}.{}",
+        std::process::id(),
+        report.file_count
+    ));
+    let mut src = BufReader::new(
+        File::open(path).with_context(|| format!("open {}", path.display()))?,
+    );
+    let (compressed_bytes, hasher) = {
+        struct HashingWriter<W: Write> {
+            inner: W,
+            hasher: blake3::Hasher,
+            written: u64,
+        }
+        impl<W: Write> Write for HashingWriter<W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = self.inner.write(buf)?;
+                self.hasher.update(&buf[..n]);
+                self.written += n as u64;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        let hw = HashingWriter {
+            inner: BufWriter::new(File::create(&tmp_zst)?),
+            hasher: blake3::Hasher::new(),
+            written: 0,
+        };
+        let mut enc = zstd::Encoder::new(hw, ZSTD_LEVEL)?;
+        std::io::copy(&mut src, &mut enc)?;
+        let mut hw = enc.finish()?;
+        hw.flush()?;
+        (hw.written, hw.hasher)
+    };
+
+    if compressed_bytes * 100 < size * 92 {
+        let hash = BlobHash(*hasher.finalize().as_bytes());
+        if seen_blobs.insert(hash) {
+            report.unique_blobs_in_tree += 1;
+            report.unique_raw_bytes_in_tree += size;
+            report.unique_bytes_in_tree += compressed_bytes;
+            report.standalone_count += 1;
+            report.compressed_blobs += 1;
+            let dest = blob_path(blob_store_dir, &hash);
+            if !dest.exists() {
+                if let Some(p) = dest.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::rename(&tmp_zst, &dest)?;
+                report.new_blobs_written += 1;
+                report.new_bytes_written += compressed_bytes;
+            } else {
+                let _ = fs::remove_file(&tmp_zst);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_zst);
+        }
+        Ok((hash, BlobEncoding::Zstd, compressed_bytes))
+    } else {
+        let _ = fs::remove_file(&tmp_zst);
+        let hash = hash_file(path, buf)?;
+        if seen_blobs.insert(hash) {
+            report.unique_blobs_in_tree += 1;
+            report.unique_raw_bytes_in_tree += size;
+            report.unique_bytes_in_tree += size;
+            report.standalone_count += 1;
+            let dest = blob_path(blob_store_dir, &hash);
+            if !dest.exists() {
+                if let Some(p) = dest.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+                fs::copy(path, &tmp)?;
+                fs::rename(&tmp, &dest)?;
+                report.new_blobs_written += 1;
+                report.new_bytes_written += size;
+            }
+        }
+        Ok((hash, BlobEncoding::Raw, size))
+    }
+}
+
 fn hash_file(path: &Path, buf: &mut [u8]) -> Result<BlobHash> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
@@ -396,7 +550,16 @@ impl Manifest {
     pub fn write_to_file(&self, path: &Path) -> Result<()> {
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         let file = File::create(&tmp)?;
-        let mut w = BufWriter::new(file);
+        let mut enc = zstd::Encoder::new(BufWriter::new(file), ZSTD_LEVEL)?;
+        self.write_raw(&mut enc)?;
+        let mut inner = enc.finish()?;
+        inner.flush()?;
+        drop(inner);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    fn write_raw(&self, w: &mut impl Write) -> Result<()> {
         w.write_all(MAGIC)?;
         w.write_all(&(self.entries.len() as u64).to_le_bytes())?;
         for e in &self.entries {
@@ -413,11 +576,13 @@ impl Manifest {
                 }
                 EntryKind::File {
                     blob_hash,
+                    encoding,
                     blob_offset,
                     size,
                 } => {
                     w.write_all(&[1u8])?;
                     w.write_all(&blob_hash.0)?;
+                    w.write_all(&[*encoding as u8])?;
                     w.write_all(&blob_offset.to_le_bytes())?;
                     w.write_all(&size.to_le_bytes())?;
                 }
@@ -428,29 +593,40 @@ impl Manifest {
                 }
             }
         }
-        w.flush()?;
-        drop(w);
-        fs::rename(&tmp, path)?;
         Ok(())
     }
 
     pub fn read_from_file(path: &Path) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("open manifest {}", path.display()))?;
-        let mut r = BufReader::new(file);
+        let mut file = File::open(path).with_context(|| format!("open manifest {}", path.display()))?;
+        let mut peek = [0u8; 4];
+        file.read_exact(&mut peek)?;
+        drop(file);
+
+        let file = File::open(path)?;
+        if peek == ZSTD_MAGIC {
+            let mut dec = zstd::Decoder::new(BufReader::new(file))?;
+            Self::read_raw(&mut dec)
+        } else {
+            let mut r = BufReader::new(file);
+            Self::read_raw(&mut r)
+        }
+    }
+
+    fn read_raw(r: &mut impl Read) -> Result<Self> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
         if &magic != MAGIC {
-            bail!("bad manifest magic (expected CCFS0002)");
+            bail!("bad manifest magic (expected CCFS0003)");
         }
-        let count = read_u64(&mut r)? as usize;
+        let count = read_u64(r)? as usize;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            let id = read_u64(&mut r)?;
-            let parent_id = read_u64(&mut r)?;
-            let mode = read_u32(&mut r)?;
-            let mtime_secs = read_u32(&mut r)?;
-            let mtime_nanos = read_u32(&mut r)?;
-            let name_len = read_u32(&mut r)? as usize;
+            let id = read_u64(r)?;
+            let parent_id = read_u64(r)?;
+            let mode = read_u32(r)?;
+            let mtime_secs = read_u32(r)?;
+            let mtime_nanos = read_u32(r)?;
+            let name_len = read_u32(r)? as usize;
             let mut name = vec![0u8; name_len];
             r.read_exact(&mut name)?;
             let mut tag = [0u8; 1];
@@ -460,16 +636,20 @@ impl Manifest {
                 1 => {
                     let mut hash = [0u8; 32];
                     r.read_exact(&mut hash)?;
-                    let blob_offset = read_u64(&mut r)?;
-                    let size = read_u64(&mut r)?;
+                    let mut enc_byte = [0u8; 1];
+                    r.read_exact(&mut enc_byte)?;
+                    let encoding = BlobEncoding::from_u8(enc_byte[0])?;
+                    let blob_offset = read_u64(r)?;
+                    let size = read_u64(r)?;
                     EntryKind::File {
                         blob_hash: BlobHash(hash),
+                        encoding,
                         blob_offset,
                         size,
                     }
                 }
                 2 => {
-                    let len = read_u32(&mut r)? as usize;
+                    let len = read_u32(r)? as usize;
                     let mut target = vec![0u8; len];
                     r.read_exact(&mut target)?;
                     EntryKind::Symlink { target }

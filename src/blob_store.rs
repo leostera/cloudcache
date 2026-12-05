@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 use walkdir::WalkDir;
 
-use crate::manifest::{BlobHash, blob_path};
+use crate::manifest::{BlobEncoding, BlobHash, blob_path};
 
 #[derive(Default)]
 pub struct CacheStats {
@@ -213,7 +213,7 @@ impl BlobStore {
         blob_path(&self.cache_dir, hash)
     }
 
-    pub async fn ensure_local(&self, hash: BlobHash) -> Result<PathBuf> {
+    pub async fn ensure_local(&self, hash: BlobHash, encoding: BlobEncoding) -> Result<PathBuf> {
         let local_path = self.path_for(&hash);
         if self.lru.lock().touch(&hash) && local_path.exists() {
             self.stats.local_hits.fetch_add(1, Ordering::Relaxed);
@@ -259,12 +259,14 @@ impl BlobStore {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1))).await;
         }
-        let bytes = match fetched {
+        let wire_bytes = match fetched {
             Some(b) => b,
             None => return Err(last_err.unwrap()).with_context(|| format!("GET {url}")),
         };
 
-        let actual = blake3::hash(&bytes);
+        // Always verify blake3(wire_bytes) == hash BEFORE feeding bytes to zstd decoder
+        // (enforces specs/content-integrity.spock).
+        let actual = blake3::hash(&wire_bytes);
         if actual.as_bytes() != &hash.0 {
             bail!(
                 "corrupt blob from remote: expected {:?}, got {}",
@@ -273,15 +275,23 @@ impl BlobStore {
             );
         }
 
-        let size = bytes.len() as u64;
-        self.write_local_blob(&local_path, &bytes).await?;
+        let wire_size = wire_bytes.len() as u64;
+        let local_bytes: Vec<u8> = match encoding {
+            BlobEncoding::Raw => wire_bytes.to_vec(),
+            BlobEncoding::Zstd => tokio::task::spawn_blocking(move || {
+                zstd::stream::decode_all(&wire_bytes[..]).context("zstd decode blob")
+            })
+            .await??,
+        };
+        let local_size = local_bytes.len() as u64;
+        self.write_local_blob(&local_path, &local_bytes).await?;
 
         self.stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
-        self.stats.remote_bytes.fetch_add(size, Ordering::Relaxed);
+        self.stats.remote_bytes.fetch_add(wire_size, Ordering::Relaxed);
 
         let to_remove = {
             let mut lru = self.lru.lock();
-            lru.insert(hash, size, true);
+            lru.insert(hash, local_size, true);
             lru.evict_over(self.max_bytes, Some(hash), self.remote_url.is_some())
         };
         self.remove_evicted(to_remove).await;
@@ -304,6 +314,7 @@ impl BlobStore {
     pub async fn read_slice(
         &self,
         blob_hash: BlobHash,
+        encoding: BlobEncoding,
         blob_offset: u64,
         file_size: u64,
         file_offset: u64,
@@ -312,7 +323,7 @@ impl BlobStore {
         if file_offset >= file_size {
             return Ok(Vec::new());
         }
-        let path = self.ensure_local_pinned(blob_hash).await?;
+        let path = self.ensure_local_pinned(blob_hash, encoding).await?;
         struct UnpinGuard<'a> {
             lru: &'a Mutex<LruState>,
             hash: BlobHash,
@@ -331,7 +342,7 @@ impl BlobStore {
         tokio::task::spawn_blocking(move || read_exact_slice(&path, abs_offset, to_read)).await?
     }
 
-    async fn ensure_local_pinned(&self, hash: BlobHash) -> Result<PathBuf> {
+    async fn ensure_local_pinned(&self, hash: BlobHash, encoding: BlobEncoding) -> Result<PathBuf> {
         let local_path = self.path_for(&hash);
         {
             let mut lru = self.lru.lock();
@@ -342,7 +353,7 @@ impl BlobStore {
             }
         }
         loop {
-            let path = self.ensure_local(hash).await?;
+            let path = self.ensure_local(hash, encoding).await?;
             let mut lru = self.lru.lock();
             if lru.touch(&hash) && path.exists() {
                 lru.pin(hash);
