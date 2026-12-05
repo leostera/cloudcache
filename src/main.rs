@@ -1,27 +1,31 @@
 mod blob_store;
 mod config;
+mod daemon;
+mod fuse_vfs;
 mod manifest;
 mod mock_remote;
+mod mount;
 mod push;
+mod shim;
 mod vfs;
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 
 use crate::blob_store::{BlobStore, HttpAuth};
 use crate::config::Config;
+use crate::daemon::{DaemonReq, DaemonResp, ensure_daemon_running, run_daemon, send_request, socket_path};
 use crate::manifest::{Manifest, ingest_dir};
-use crate::vfs::CloudCacheFs;
+use crate::mount::MountedTree;
 
 #[derive(Parser)]
-#[command(name = "cloudcache", about = "Content-addressed lazy build cache over NFSv3 + HTTP/R2")]
+#[command(name = "cloudcache", about = "Content-addressed lazy build cache over NFSv3/FUSE + Cloudflare R2")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -55,13 +59,74 @@ enum ConfigCmd {
 }
 
 #[derive(Subcommand)]
+enum ShimCmd {
+    /// Install transparent PATH shims for pnpm, bun, and cargo into ~/.cloudcache/shims.
+    Install {
+        /// Directory where shims will be written (default: ~/.cloudcache/shims).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Manage per-machine CloudCache configuration (~/.cloudcache/config.toml).
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
-    /// Walk a directory, deduplicate blobs (with package-aligned packs) into a CAS store, and emit a binary manifest.
+    /// Run the shared background daemon serving persistent mounts and the bounded local LRU.
+    Daemon {
+        /// Stay in the foreground (default spawns detached unless passed).
+        #[arg(long, default_value_t = false)]
+        foreground: bool,
+    },
+    /// Lazily mount a manifest at <mountpoint> via the background daemon (auto-starts daemon).
+    Mount {
+        /// Local manifest file to mount.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Remote manifest name (/api/m/<name>) to fetch and mount.
+        #[arg(long)]
+        manifest_name: Option<String>,
+        /// Directory where the tree will be mounted.
+        #[arg(long)]
+        mount: PathBuf,
+    },
+    /// Unmount a path currently served by the background daemon.
+    Unmount {
+        /// Mounted directory path to unmount.
+        mountpoint: PathBuf,
+    },
+    /// Show active daemon mounts, local LRU usage, and cache hit/miss stats.
+    Status {
+        /// Emit machine-readable JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Stop the background daemon and cleanly unmount all active mounts.
+    Stop,
+    /// Lockfile-keyed install sync: mounts prebuilt node_modules on hit, or installs + pushes on miss.
+    Sync {
+        /// Package manager tool ("pnpm", "bun", or "npm").
+        #[arg(long)]
+        tool: String,
+        /// Project directory (default: current working directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Do not push newly installed node_modules back to remote on miss.
+        #[arg(long, default_value_t = false)]
+        no_push: bool,
+        /// Arguments passed through to the underlying package manager on miss.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Manage transparent PATH shims for pnpm, bun, and cargo.
+    Shim {
+        #[command(subcommand)]
+        cmd: ShimCmd,
+    },
+    /// Walk a directory, pack + zstd-compress blobs into a CAS store, and emit a binary manifest.
     Ingest {
         /// Source directory to ingest (e.g. node_modules or target).
         source: PathBuf,
@@ -128,7 +193,7 @@ enum Cmd {
         /// Remote API base URL (defaults to config `remote`).
         #[arg(long)]
         remote: Option<String>,
-        /// Directory where the NFSv3 filesystem will be mounted.
+        /// Directory where the filesystem will be mounted.
         #[arg(long)]
         mount: PathBuf,
         /// Working directory for the command.
@@ -206,6 +271,124 @@ async fn main() -> Result<()> {
                     .unwrap_or_else(|| Config::default_cache_dir().unwrap_or_default());
                 println!("cache_dir: {}", cache_dir.display());
                 println!("max_cache_mb: {}", cfg.max_cache_mb.unwrap_or(20_480));
+            }
+        },
+        Cmd::Daemon { foreground } => {
+            if foreground {
+                run_daemon().await?;
+            } else {
+                let sock = ensure_daemon_running().await?;
+                println!("cloudcache daemon running at {}", sock.display());
+            }
+        }
+        Cmd::Mount {
+            manifest,
+            manifest_name,
+            mount,
+        } => {
+            let sock = ensure_daemon_running().await?;
+            let resp = send_request(
+                &sock,
+                &DaemonReq::Mount {
+                    manifest_path: manifest,
+                    manifest_name,
+                    mountpoint: mount,
+                },
+            )
+            .await?;
+            match resp {
+                DaemonResp::Ok { message } => println!("{message}"),
+                DaemonResp::Err { error } => bail!("{error}"),
+                other => bail!("unexpected daemon response: {other:?}"),
+            }
+        }
+        Cmd::Unmount { mountpoint } => {
+            let sock = socket_path()?;
+            let resp = send_request(&sock, &DaemonReq::Unmount { mountpoint }).await?;
+            match resp {
+                DaemonResp::Ok { message } => println!("{message}"),
+                DaemonResp::Err { error } => bail!("{error}"),
+                other => bail!("unexpected daemon response: {other:?}"),
+            }
+        }
+        Cmd::Status { json } => {
+            let sock = socket_path()?;
+            let resp = send_request(&sock, &DaemonReq::Status).await?;
+            match resp {
+                DaemonResp::Status { data } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&data)?);
+                    } else {
+                        println!("cloudcache daemon (pid {})", data.pid);
+                        println!("  remote: {}", data.remote.as_deref().unwrap_or("<unset>"));
+                        println!(
+                            "  cache:  {:.1} MiB / {:.0} MiB ({} blobs, {} hits, {} fetches, {:.1} MiB wire)",
+                            mib(data.local_bytes),
+                            mib(data.max_bytes),
+                            data.local_blobs,
+                            data.stats.local_hits,
+                            data.stats.remote_fetches,
+                            mib(data.stats.remote_bytes),
+                        );
+                        if data.mounts.is_empty() {
+                            println!("  mounts: (none)");
+                        } else {
+                            println!("  mounts ({}):", data.mounts.len());
+                            for m in &data.mounts {
+                                println!(
+                                    "    {}  [{}]  opened {}/{} files ({:.1} MiB logical)",
+                                    m.mountpoint.display(),
+                                    m.label,
+                                    m.unique_files_read,
+                                    m.total_files_in_tree,
+                                    mib(m.logical_tree_bytes),
+                                );
+                            }
+                        }
+                    }
+                }
+                DaemonResp::Err { error } => bail!("{error}"),
+                other => bail!("unexpected daemon response: {other:?}"),
+            }
+        }
+        Cmd::Stop => {
+            let sock = socket_path()?;
+            let resp = send_request(&sock, &DaemonReq::Stop).await?;
+            match resp {
+                DaemonResp::Ok { message } => println!("{message}"),
+                DaemonResp::Err { error } => bail!("{error}"),
+                other => bail!("unexpected daemon response: {other:?}"),
+            }
+        }
+        Cmd::Sync {
+            tool,
+            dir,
+            no_push,
+            args,
+        } => {
+            let project_dir = match dir {
+                Some(d) => d,
+                None => std::env::current_dir()?,
+            };
+            let real_args = if args.is_empty() {
+                vec!["install".to_owned()]
+            } else {
+                args
+            };
+            shim::sync_node_modules(&tool, &project_dir, &real_args, no_push).await?;
+        }
+        Cmd::Shim { cmd } => match cmd {
+            ShimCmd::Install { dir } => {
+                let shim_dir = match dir {
+                    Some(d) => d,
+                    None => shim::default_shim_dir()?,
+                };
+                let installed = shim::install_shims(&shim_dir)?;
+                for p in &installed {
+                    println!("installed shim: {}", p.display());
+                }
+                println!("\nAdd to your shell profile (~/.zshrc or ~/.bashrc):");
+                println!("  export PATH=\"{}:$PATH\"", shim_dir.display());
             }
         },
         Cmd::Ingest {
@@ -324,24 +507,19 @@ async fn main() -> Result<()> {
             let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
             let blobs_dir = cache.join("blobs");
-            let dirty_dir = cache.join("dirty");
+            let dirty_dir = cache
+                .join("dirty")
+                .join(format!("run-{}", std::process::id()));
             let blobs = Arc::new(BlobStore::new(
                 blobs_dir,
                 max_cache_mb * 1024 * 1024,
                 remote,
                 &auth,
             )?);
-            let fs = CloudCacheFs::from_manifest(tree, blobs.clone(), dirty_dir)?;
 
-            let listener = NFSTcpListener::bind("127.0.0.1:0", fs.clone()).await?;
-            let port = listener.get_listen_port();
-            let server_task = tokio::spawn(async move {
-                let _ = listener.handle_forever().await;
-            });
-
-            std::fs::create_dir_all(&mount)?;
             let t_mount = Instant::now();
-            mount_nfs(port, &mount, locallocks)?;
+            let mounted =
+                MountedTree::mount(tree, blobs.clone(), mount, dirty_dir, locallocks).await?;
             let mount_ms = t_mount.elapsed().as_secs_f64() * 1000.0;
 
             let t_cmd = Instant::now();
@@ -354,14 +532,13 @@ async fn main() -> Result<()> {
             let cmd_secs = t_cmd.elapsed().as_secs_f64();
 
             if let Some(out_manifest) = &save_manifest {
-                let committed = fs.commit_to_manifest().await?;
+                let committed = mounted.fs().commit_to_manifest().await?;
                 committed.write_to_file(out_manifest)?;
             }
 
-            let unmount_res = unmount_nfs(&mount);
-            server_task.abort();
+            let fs_stats = mounted.stats();
+            let unmount_res = mounted.unmount();
 
-            let fs_stats = fs.stats.snapshot();
             let cache_stats = blobs.stats.snapshot();
             let local_bytes = blobs.local_bytes();
             let local_blobs = blobs.local_blob_count();
@@ -408,46 +585,6 @@ async fn main() -> Result<()> {
             if !status.success() {
                 bail!("command exited with status {status}");
             }
-        }
-    }
-    Ok(())
-}
-
-fn mount_nfs(port: u16, mountpoint: &Path, locallocks: bool) -> Result<()> {
-    let lock_opt = if locallocks { "locallocks" } else { "nolocks" };
-    let opts = format!("{lock_opt},vers=3,tcp,port={port},mountport={port}");
-    let out = Command::new("/sbin/mount_nfs")
-        .args(["-o", &opts, "127.0.0.1:/"])
-        .arg(mountpoint)
-        .output()
-        .context("spawn /sbin/mount_nfs")?;
-    if !out.status.success() {
-        bail!(
-            "mount_nfs failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-fn unmount_nfs(mountpoint: &Path) -> Result<()> {
-    let out = Command::new("/sbin/umount")
-        .arg(mountpoint)
-        .output()
-        .context("spawn /sbin/umount")?;
-    if !out.status.success() {
-        let out2 = Command::new("/sbin/umount")
-            .arg("-f")
-            .arg(mountpoint)
-            .output()
-            .context("spawn /sbin/umount -f")?;
-        if !out2.status.success() {
-            bail!(
-                "umount failed ({}): {}",
-                out2.status,
-                String::from_utf8_lossy(&out2.stderr).trim()
-            );
         }
     }
     Ok(())

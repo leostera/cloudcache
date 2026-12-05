@@ -253,6 +253,14 @@ const worker = {
           },
         });
       }
+      if (method === "HEAD") {
+        const head = await env.BUCKET.head(key);
+        if (!head) return new Response(null, { status: 404 });
+        return new Response(null, {
+          status: 200,
+          headers: { "content-length": String(head.size) },
+        });
+      }
       if (method === "PUT") {
         await env.BUCKET.put(key, request.body);
         return new Response("ok", { status: 200 });

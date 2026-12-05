@@ -221,6 +221,24 @@ async fn upload_one(
     Ok(())
 }
 
+pub async fn remote_manifest_exists(
+    remote_url: &str,
+    auth: &HttpAuth,
+    name: &str,
+) -> Result<bool> {
+    let remote = remote_url.trim_end_matches('/');
+    let url = format!("{remote}/m/{name}");
+    let http = build_http_client(4, auth)?;
+    let resp = http.head(&url).send().await?;
+    if resp.status().is_success() {
+        Ok(true)
+    } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        Ok(false)
+    } else {
+        bail!("HEAD {url} returned {}", resp.status());
+    }
+}
+
 pub async fn fetch_remote_manifest(
     remote_url: &str,
     auth: &HttpAuth,
