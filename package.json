@@ -11,7 +11,7 @@
     "specs:check": "spock test specs --no-cache",
     "specs:prove": "sh specs/prove.sh",
     "test:conformance": "vitest run",
-    "test:loom": "RUSTFLAGS='--cfg loom' cargo gc test -p cloudcache-core --lib",
+    "test:loom": "RUSTFLAGS='--cfg loom' cargo test -p cloudcache-core --lib",
     "worker:build": "bun run --cwd packages/cloudcache-cli worker:build",
     "site:build": "bun run --cwd sites/cloudcache.leostera.dev build",
     "check": "bun run pkg:build && bun run specs:check && bun run specs:prove && bun run worker:build && bun run site:build && bun run test:loom && bun run test:conformance",
