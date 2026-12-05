@@ -102,6 +102,28 @@ export function createInstance(options: CreateOptions): Created {
   };
 }
 
+/**
+ * The commands that connect a deployed instance to its first machine. The scaffold prints them and
+ * the generated README contains them, so both always say the same thing. With token auth the token
+ * is generated once, kept in `$TOKEN`, and used for both the Worker secret and the client; its
+ * value is never printed.
+ */
+export function connectCommands(input: Readonly<{ name: string; auth: CloudCacheAuth; hosting: Hosting }>): string[] {
+  const { name, auth, hosting } = input;
+  const remoteBase = "domain" in hosting ? `https://${hosting.domain}` : `https://${name}.<your-subdomain>.workers.dev`;
+  if (auth === "access") {
+    return [`cloudcache config set --remote ${remoteBase}/api --access-app ${remoteBase} --max-cache-mb 51200`];
+  }
+  return [
+    "# Generate the cache token once and save it in your password manager: every machine uses it.",
+    "TOKEN=$(openssl rand -hex 32)",
+    `cf workers secrets update CLOUDCACHE_TOKEN --worker ${name} --type secret_text --text "$TOKEN"`,
+    `cloudcache config set --remote ${remoteBase}/api --token "$TOKEN" --max-cache-mb 51200`,
+    "# Another machine needs only the config command, with the saved token. Generating a new token",
+    "# replaces the Worker's secret and disconnects every machine already set up.",
+  ];
+}
+
 export function templates(input: Readonly<{
   name: string;
   version: string;
@@ -118,23 +140,13 @@ export function templates(input: Readonly<{
     ? `\n    // The Access application in front of this Worker. The Worker verifies its JWT on every request.\n    access: {\n      teamDomain: ${JSON.stringify(input.access?.teamDomain ?? TEAM_PLACEHOLDER)},\n      aud: ${JSON.stringify(input.access?.aud ?? AUD_PLACEHOLDER)},\n    },`
     : "";
   const remoteBase = domain === undefined ? `https://${name}.<your-subdomain>.workers.dev` : `https://${domain}`;
+  const connect = ["```sh", ...connectCommands({ name, auth, hosting }), "```"].join("\n");
   const authSteps = auth === "token"
-    ? `### 1. Set your API token secret
+    ? `### Connect this machine
 
-\`\`\`sh
-# Generate a secret token and store it on the Worker
-TOKEN=$(openssl rand -hex 32)
-cf workers secrets update CLOUDCACHE_TOKEN --worker ${name} --type secret_text --text "$TOKEN"
-\`\`\`
+Set the token on the Worker and point this machine at it:
 
-### 2. Point this machine at your CloudCache instance
-
-\`\`\`sh
-cloudcache config set \\
-  --remote ${remoteBase}/api \\
-  --token "$TOKEN" \\
-  --max-cache-mb 51200
-\`\`\``
+${connect}`
     : `### 1. Protect the hostname with Cloudflare Access
 
 Create a self-hosted Cloudflare Access application for \`${domain ?? `${name}.<your-subdomain>.workers.dev`}\`
@@ -145,12 +157,7 @@ another way.
 
 ### 2. Point this machine at your CloudCache instance
 
-\`\`\`sh
-cloudcache config set \\
-  --remote ${remoteBase}/api \\
-  --access-app ${remoteBase} \\
-  --max-cache-mb 51200
-\`\`\``;
+${connect}`;
 
   return {
     "package.json": `${JSON.stringify({
@@ -350,18 +357,18 @@ export function main(argv: readonly string[], userAgent = process.env["npm_confi
         ? "yarn"
         : "npm";
   const where = relative(process.cwd(), created.directory) || ".";
-  const nextAuth = created.auth === "token"
-    ? `  cf workers secrets update CLOUDCACHE_TOKEN --worker ${created.name} --type secret_text --text "$(openssl rand -hex 32)"`
-    : created.accessPending
-      ? `  # Before deploying: fill in access.teamDomain and access.aud in cloudflare.config.ts`
-      : `  # Then point machines at it with \`cloudcache config set --access-app ...\``;
+  const steps = [
+    `cd ${where}`,
+    `${run} install`,
+    ...(created.accessPending ? ["# Before deploying: fill in access.teamDomain and access.aud in cloudflare.config.ts"] : []),
+    `${run} run deploy`,
+    ...connectCommands(created),
+  ];
 
   process.stdout.write(`Created ${where}: the CloudCache instance "${created.name}" (auth: ${created.auth}).
 
-  cd ${where}
-  ${run} install
-${created.accessPending ? `${nextAuth}\n  ${run} run deploy` : `  ${run} run deploy\n${nextAuth}`}
+${steps.map((line) => `  ${line}`).join("\n")}
 
-See ${where}/README.md for machine setup with \`cloudcache config set\`.\n`);
+These steps are also in ${where}/README.md.\n`);
   return 0;
 }

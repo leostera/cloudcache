@@ -1,10 +1,10 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, expect, test } from "vitest";
-import { cloudcache, createInstance, main, workerNameFor } from "../packages/cloudcache-cli/dist/index.js";
+import { describe, expect, test, vi } from "vitest";
+import { cloudcache, connectCommands, createInstance, main, packageVersion, workerNameFor } from "../packages/cloudcache-cli/dist/index.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const AUD = "0123456789abcdef".repeat(4);
@@ -74,6 +74,47 @@ describe("cloudcache npm package (create CLI + cloudcache/cloudflare helper)", (
     } finally {
       await rm(parent, { recursive: true, force: true });
     }
+  });
+
+  test("the printed next steps and the README hand off the same token, generated once and never shown", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "cc-create-test-"));
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      for (const auth of ["token", "access"] as const) {
+        write.mockClear();
+        const target = join(parent, auth);
+        const access = auth === "access" ? ["--access-team", "example.cloudflareaccess.com", "--access-aud", AUD] : [];
+        expect(main(["create", target, "--domain", "cache.example.com", "--auth", auth, ...access], "bun/1.4.5")).toBe(0);
+        const printed = write.mock.calls.map(([chunk]) => String(chunk)).join("");
+        const readme = await readFile(join(target, "README.md"), "utf8");
+        const commands = connectCommands({ name: auth, auth, hosting: { domain: "cache.example.com" } });
+        for (const line of commands) {
+          expect(printed).toContain(line);
+          expect(readme).toContain(line);
+        }
+        // No token value is ever printed or written.
+        expect(printed).not.toMatch(/[0-9a-f]{64}/);
+        expect(readme).not.toMatch(/[0-9a-f]{64}/);
+      }
+      const token = connectCommands({ name: "c", auth: "token", hosting: { domain: "cache.example.com" } }).join("\n");
+      // Generated once, then the same value goes to the Worker and to the client.
+      expect(token.match(/openssl rand/g)).toHaveLength(1);
+      expect(token).toContain('--text "$TOKEN"');
+      expect(token).toContain('--token "$TOKEN"');
+      expect(token).toMatch(/Another machine needs only the config command/);
+    } finally {
+      write.mockRestore();
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  test("`--version` prints the release version for both CLIs", () => {
+    const rust = spawnSync(join(ROOT, "target/release/cloudcache"), ["--version"], { encoding: "utf8" });
+    expect(rust.status, rust.stderr).toBe(0);
+    expect(rust.stdout.trim()).toBe(`cloudcache ${packageVersion()}`);
+    const node = spawnSync("node", [join(ROOT, "packages/cloudcache-cli/dist/bin.js"), "--version"], { encoding: "utf8" });
+    expect(node.status, node.stderr).toBe(0);
+    expect(node.stdout.trim()).toBe(packageVersion());
   });
 
   test("workerNameFor normalizes directory names", () => {
