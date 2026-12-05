@@ -1,6 +1,4 @@
-import cloudcacheServer, { type CloudCacheEnv } from "cloudcache/server";
-
-interface SiteEnv extends CloudCacheEnv {
+interface SiteEnv {
   ASSETS: { fetch(request: Request): Promise<Response> };
 }
 
@@ -18,7 +16,7 @@ CloudCache uses the \`cf\` CLI (never wrangler).
 Personal / public instance (Bearer token auth):
 
 \`\`\`sh
-npx cloudcache create my-cache --domain cloudcache.example.com
+npx cloudcache create my-cache --domain cache.example.com
 cd my-cache
 bun install
 bun run deploy
@@ -30,7 +28,7 @@ cf workers secrets update CLOUDCACHE_TOKEN --worker my-cache --type secret_text 
 Team / internal instance behind Cloudflare Access:
 
 \`\`\`sh
-npx cloudcache create team-cache --domain cloudcache.internal.example.com --auth access
+npx cloudcache create team-cache --domain cache.internal.example.com --auth access
 cd team-cache
 bun install
 bun run deploy
@@ -49,7 +47,7 @@ Personal / Bearer token:
 
 \`\`\`sh
 cloudcache config set \\
-  --remote https://cloudcache.example.com/api \\
+  --remote https://cache.example.com/api \\
   --token "$TOKEN" \\
   --max-cache-mb 51200
 \`\`\`
@@ -58,8 +56,8 @@ Team / Cloudflare Access:
 
 \`\`\`sh
 cloudcache config set \\
-  --remote https://cloudcache.internal.example.com/api \\
-  --access-app https://cloudcache.internal.example.com \\
+  --remote https://cache.internal.example.com/api \\
+  --access-app https://cache.internal.example.com \\
   --max-cache-mb 51200
 \`\`\`
 
@@ -89,9 +87,6 @@ export default {
           "x-content-type-options": "nosniff",
         },
       });
-    }
-    if (url.pathname.startsWith("/api/")) {
-      return cloudcacheServer.fetch(request, env);
     }
     return env.ASSETS.fetch(request);
   },
