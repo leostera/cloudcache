@@ -14,12 +14,26 @@ If you are an agent following this guide, stop and ask the user before running a
    - **My team** → follow the *Team / Cloudflare Access* sections below.
 2. **Which domain and Worker name should the backend use?** (e.g. `cache.example.com`, `my-cache`).
    The domain must be a zone on the user's Cloudflare account.
+3. **Where should the backend project live?** The backend is a small project you deploy and
+   update over time, so keep it in Git rather than a throwaway directory:
+   - **An existing infrastructure repo** (if you know of one, suggest it by path) → scaffold it
+     into a subdirectory such as `cloudcache/` and commit it there.
+   - **A new Git repo** → scaffold it into its own directory, `git init`, and commit.
 
 Do not pick an answer on the user's behalf; wait for their reply, then follow only the matching path.
 
 ## 1. Deploy your own backend (Cloudflare Workers + R2)
 
 CloudCache deploys with the `cf` CLI (never `wrangler`).
+
+`cloudcache-cli create <directory>` scaffolds the backend into `<directory>`, and `--name` sets the
+Worker name. Commit the scaffolded project before deploying, and redeploy from that repo later.
+
+- **New repo:** run the commands below as shown, then `git init && git add -A && git commit -m "Add CloudCache backend"`
+  inside the new directory.
+- **Existing infrastructure repo:** run `create` from the repo root with a subdirectory and an
+  explicit name, e.g. `npx cloudcache-cli create cloudcache --name my-cache --domain cache.example.com`,
+  then commit that subdirectory.
 
 ### Personal / public instance (Bearer token auth)
 
