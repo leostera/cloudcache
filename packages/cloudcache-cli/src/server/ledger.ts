@@ -104,6 +104,14 @@ export function blobKey(ref: BlobRef): string {
   return ref.ns === "b" ? `b/${ref.hash}` : `bazel/cas/${ref.hash}`;
 }
 
+/** Prefix of multipart uploads that have not been verified yet. */
+export const STAGING_PREFIX = "upload/";
+
+/** R2 key a multipart upload is assembled under before verification. */
+export function stagingKey(hash: string, nonce: string): string {
+  return `${STAGING_PREFIX}b/${hash}/${nonce}`;
+}
+
 /** R2 key of a root's object. */
 export function rootKey(kind: RootKind, name: string): string {
   return kind === "tree" ? `m/${name}` : `bazel/ac/${name}`;
@@ -517,6 +525,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     }
     const freedByRoots = expired.reduce((sum, r) => sum + r.bytes, 0);
     const swept = await this.sweepBlobs(startedAt);
+    await this.sweepStaging(startedAt);
     const run: CollectionRun = {
       startedAt,
       finishedAt: this.now(),
@@ -606,6 +615,17 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
    * Deletes up to one batch of blobs that no root references and that are not fresh. Each blob is
    * marked `deleting` synchronously first, so `/has` reports it missing and re-uploads wait.
    */
+  /** Deletes staged uploads a crashed request left behind, once they are older than the grace window. */
+  private async sweepStaging(now: number): Promise<void> {
+    let cursor: string | undefined;
+    do {
+      const page = await this.env.BUCKET.list({ prefix: STAGING_PREFIX, limit: R2_DELETE_BATCH, ...(cursor ? { cursor } : {}) });
+      const stale = page.objects.filter((o) => o.uploaded.getTime() < now - this.policy.graceMs).map((o) => o.key);
+      if (stale.length > 0) await this.env.BUCKET.delete(stale);
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+  }
+
   private async sweepBlobs(now: number): Promise<{ count: number; bytes: number }> {
     const doomed = this.ctx.storage.transactionSync(() => {
       const rows = this.ctx.storage.sql

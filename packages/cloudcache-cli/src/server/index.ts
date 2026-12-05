@@ -4,7 +4,7 @@
 import { blake3 } from "@noble/hashes/blake3.js";
 import { Hono, type Context } from "hono";
 import { renderDashboardPage, uiAsset } from "../ui/page.js";
-import { type BlobRef, type CloudCacheLedger, type LedgerEnv, type RootKind, blobKey, rootKey } from "./ledger.js";
+import { type BlobRef, type CloudCacheLedger, type LedgerEnv, type RootKind, blobKey, rootKey, stagingKey } from "./ledger.js";
 import { ManifestDecodeError, manifestBlobRefs, toHex } from "./manifest.js";
 import { ProtoDecodeError, actionResultRefs, treeFileRefs, type Digest } from "./reapi.js";
 import type { DurableObjectStubLike, R2BucketLike, R2UploadedPartLike } from "./types.js";
@@ -171,34 +171,73 @@ app.put("/api/b/:hash", async (c) => {
   return c.text("ok");
 });
 
-// Multipart upload for large standalone blobs (> 32 MiB, e.g. workerd).
+// Multipart upload for large standalone blobs (> 32 MiB, e.g. workerd). Parts are assembled under
+// a staging key unique to the upload, then hashed as a stream; only verified bytes are copied to
+// `b/<hash>`, so a blob key never holds content that does not match its name. The upload ID handed
+// to the client is opaque and carries the staging nonce: `<nonce>.<r2UploadId>`.
+const UPLOAD_NONCE = /^[0-9a-f-]{36}$/;
+
+function stagedUpload(c: AppContext): { hash: string; key: string; uploadId: string } | Response {
+  const hash = c.req.param("hash") ?? "";
+  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  const token = decodeURIComponent(c.req.param("uploadId") ?? "");
+  const dot = token.indexOf(".");
+  const nonce = token.slice(0, dot);
+  if (dot < 0 || !UPLOAD_NONCE.test(nonce)) return c.text("invalid upload id", 400);
+  return { hash, key: stagingKey(hash, nonce), uploadId: token.slice(dot + 1) };
+}
+
 app.post("/api/mp/:hash/start", async (c) => {
   const hash = c.req.param("hash");
   if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
   await ledger(c.env).beginUpload("b", hash);
-  const upload = await c.env.BUCKET.createMultipartUpload(blobKey({ ns: "b", hash }));
-  return c.json({ uploadId: upload.uploadId });
+  const nonce = crypto.randomUUID();
+  const upload = await c.env.BUCKET.createMultipartUpload(stagingKey(hash, nonce));
+  return c.json({ uploadId: `${nonce}.${upload.uploadId}` });
 });
 
 app.put("/api/mp/:hash/:uploadId/:part", async (c) => {
-  const hash = c.req.param("hash");
-  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  const staged = stagedUpload(c);
+  if (staged instanceof Response) return staged;
   const partNumber = Number(c.req.param("part"));
   if (!Number.isInteger(partNumber) || partNumber < 1) return c.text("invalid partNumber", 400);
-  const upload = c.env.BUCKET.resumeMultipartUpload(blobKey({ ns: "b", hash }), decodeURIComponent(c.req.param("uploadId")));
+  const upload = c.env.BUCKET.resumeMultipartUpload(staged.key, staged.uploadId);
   const uploaded = await upload.uploadPart(partNumber, c.req.raw.body ?? new Uint8Array());
   return c.json({ partNumber: uploaded.partNumber, etag: uploaded.etag });
 });
 
 app.post("/api/mp/:hash/:uploadId/complete", async (c) => {
-  const hash = c.req.param("hash");
-  if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
+  const staged = stagedUpload(c);
+  if (staged instanceof Response) return staged;
   const { parts } = await c.req.json<{ parts: R2UploadedPartLike[] }>();
-  const upload = c.env.BUCKET.resumeMultipartUpload(blobKey({ ns: "b", hash }), decodeURIComponent(c.req.param("uploadId")));
-  const object = await upload.complete(parts);
-  await ledger(c.env).finishUpload("b", hash, object.size);
-  return c.text("ok");
+  await c.env.BUCKET.resumeMultipartUpload(staged.key, staged.uploadId).complete(parts);
+  try {
+    const actual = await hashObject(c.env, staged.key);
+    if (actual !== staged.hash) return c.text(`hash mismatch: expected ${staged.hash}, got ${actual}`, 400);
+    const object = await c.env.BUCKET.get(staged.key);
+    if (object === null) return c.text("upload vanished", 409);
+    // R2 needs a stream of known length; the copy is server-side within the Worker.
+    const sized = new FixedLengthStream(object.size);
+    await Promise.all([
+      object.body.pipeTo(sized.writable),
+      c.env.BUCKET.put(blobKey({ ns: "b", hash: staged.hash }), sized.readable),
+    ]);
+    await ledger(c.env).finishUpload("b", staged.hash, object.size);
+    return c.text("ok");
+  } finally {
+    await c.env.BUCKET.delete(staged.key);
+  }
 });
+
+/** BLAKE3 of an R2 object, read as a stream. */
+async function hashObject(env: CloudCacheEnv, key: string): Promise<string | null> {
+  const object = await env.BUCKET.get(key);
+  if (object === null) return null;
+  const hasher = blake3.create();
+  const reader = object.body.getReader();
+  for (let read = await reader.read(); !read.done; read = await reader.read()) hasher.update(read.value);
+  return toHex(hasher.digest());
+}
 
 // Named tree manifests: GET/HEAD/PUT /api/m/<name>
 app.get("/api/m/:name", async (c) => {

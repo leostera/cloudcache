@@ -123,7 +123,7 @@ Storing every file in `node_modules` as an individual R2 object creates severe f
 | `POST /api/has` | Required | Batch existence check (`<= 200` hashes -> `{ missing }`). |
 | `GET / HEAD /api/b/:hash` | Required | Immutable content-addressed blob fetch/existence (`Cache-Control: immutable`). |
 | `PUT /api/b/:hash` | Required | Verifies `blake3(body) === hash` (`400` on mismatch) before writing to R2. |
-| `POST/PUT /api/mp/:hash/...` | Required | R2 multipart upload for standalone blobs `> 32 MiB`. |
+| `POST/PUT /api/mp/:hash/...` | Required | R2 multipart upload for standalone blobs `> 32 MiB`. Parts are assembled under `upload/`, BLAKE3-verified as a stream, and only then copied to `b/<hash>`. |
 | `GET / HEAD / PUT /api/m/:name` | Required | Named tree manifests (e.g. lockfile keys). |
 
 Authentication fails closed:
