@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -13,6 +14,8 @@ use crate::manifest::{BlobHash, EntryKind, Manifest, blob_path};
 
 const MULTIPART_THRESHOLD: u64 = 32 * 1024 * 1024;
 const PART_SIZE: usize = 32 * 1024 * 1024;
+/// A small blob's upload is tried this many times before the push fails.
+const UPLOAD_ATTEMPTS: u32 = 3;
 /// Publishing a manifest is retried this many times when blobs are collected under it.
 const PUBLISH_ATTEMPTS: u32 = 3;
 
@@ -39,6 +42,13 @@ struct CompleteMpReq {
     parts: Vec<PartInfo>,
 }
 
+/// A blob in the local store, with its size on disk.
+#[derive(Debug, Clone, Copy)]
+struct LocalBlob {
+    hash: BlobHash,
+    size: u64,
+}
+
 pub async fn push_manifest(
     manifest_path: &Path,
     store_dir: &Path,
@@ -53,7 +63,7 @@ pub async fn push_manifest(
 
     // Collect unique underlying blobs (packs + standalone large blobs).
     let mut seen = HashSet::new();
-    let mut blobs: Vec<(BlobHash, u64)> = Vec::new();
+    let mut blobs: Vec<LocalBlob> = Vec::new();
     for e in &manifest.entries {
         if let EntryKind::File {
             blob_hash, size, ..
@@ -65,7 +75,10 @@ pub async fn push_manifest(
             let actual_len = std::fs::metadata(&p)
                 .with_context(|| format!("stat local blob {}", p.display()))?
                 .len();
-            blobs.push((blob_hash, actual_len));
+            blobs.push(LocalBlob {
+                hash: blob_hash,
+                size: actual_len,
+            });
         }
     }
 
@@ -100,7 +113,7 @@ async fn upload_missing(
     http: &reqwest::Client,
     remote: &str,
     store_dir: &Path,
-    blobs: &[(BlobHash, u64)],
+    blobs: &[LocalBlob],
     concurrency: usize,
 ) -> Result<()> {
     let t0 = Instant::now();
@@ -110,7 +123,7 @@ async fn upload_missing(
     let sem_has = Arc::new(Semaphore::new(16));
     let mut has_handles = Vec::new();
     for chunk in blobs.chunks(150) {
-        let hashes: Vec<String> = chunk.iter().map(|(h, _)| h.to_hex()).collect();
+        let hashes: Vec<String> = chunk.iter().map(|b| b.hash.to_hex()).collect();
         let client = http.clone();
         let url = format!("{remote}/has");
         let sem = sem_has.clone();
@@ -130,12 +143,12 @@ async fn upload_missing(
         }
     }
 
-    let to_upload: Vec<(BlobHash, u64)> = blobs
+    let to_upload: Vec<LocalBlob> = blobs
         .iter()
         .copied()
-        .filter(|(h, _)| missing_set.contains(h))
+        .filter(|b| missing_set.contains(&b.hash))
         .collect();
-    let total_missing_bytes: u64 = to_upload.iter().map(|(_, s)| *s).sum();
+    let total_missing_bytes: u64 = to_upload.iter().map(|b| b.size).sum();
     let check_secs = t0.elapsed().as_secs_f64();
     eprintln!(
         "has-check: {} / {} blobs missing ({:.1} MiB to upload) in {:.2}s",
@@ -153,7 +166,7 @@ async fn upload_missing(
     let store_dir = Arc::new(store_dir.to_path_buf());
 
     let mut handles = Vec::with_capacity(to_upload.len());
-    for (hash, size) in to_upload {
+    for LocalBlob { hash, size } in to_upload {
         let sem = sem.clone();
         let client = http.clone();
         let remote = remote.clone();
@@ -187,7 +200,7 @@ async fn upload_one(
     remote: &str,
     hash: BlobHash,
     size: u64,
-    path: &PathBuf,
+    path: &Path,
 ) -> Result<()> {
     let hex = hash.to_hex();
     let bytes = tokio::fs::read(path)
@@ -196,17 +209,19 @@ async fn upload_one(
 
     if size <= MULTIPART_THRESHOLD {
         let url = format!("{remote}/b/{hex}");
-        for attempt in 0..3 {
-            match client.put(&url).body(bytes.clone()).send().await {
+        let mut attempt = 1;
+        loop {
+            let failure = match client.put(&url).body(bytes.clone()).send().await {
                 Ok(r) if r.status().is_success() => return Ok(()),
-                Ok(r) if attempt == 2 => bail!("PUT {url} returned {}", r.status()),
-                Err(e) if attempt == 2 => return Err(e).with_context(|| format!("PUT {url}")),
-                _ => {
-                    tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
-                }
+                Ok(r) => anyhow::anyhow!("PUT {url} returned {}", r.status()),
+                Err(e) => anyhow::Error::from(e).context(format!("PUT {url}")),
+            };
+            if attempt == UPLOAD_ATTEMPTS {
+                return Err(failure);
             }
+            tokio::time::sleep(std::time::Duration::from_millis(100 * u64::from(attempt))).await;
+            attempt += 1;
         }
-        unreachable!()
     }
 
     let start_url = format!("{remote}/mp/{hex}/start");
@@ -244,36 +259,49 @@ async fn upload_one(
     Ok(())
 }
 
-pub async fn remote_manifest_exists(remote_url: &str, auth: &HttpAuth, name: &str) -> Result<bool> {
-    let remote = remote_url.trim_end_matches('/');
-    let url = format!("{remote}/m/{name}");
-    let http = build_http_client(4, auth)?;
-    let resp = http.head(&url).send().await?;
-    if resp.status().is_success() {
-        Ok(true)
-    } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        Ok(false)
-    } else {
-        bail!("HEAD {url} returned {}", resp.status());
-    }
+/// A CloudCache remote's tree API, with the credentials to reach it.
+#[derive(Debug, Clone, Copy)]
+pub struct Remote<'a> {
+    url: &'a str,
+    auth: &'a HttpAuth,
 }
 
-/// Fetches the remote's current version of a named tree. Never cached locally: a name can be
-/// republished with other contents, and only the version the remote serves has its blobs kept.
-pub async fn fetch_remote_manifest(
-    remote_url: &str,
-    auth: &HttpAuth,
-    name: &str,
-) -> Result<Manifest> {
-    let remote = remote_url.trim_end_matches('/');
-    let url = format!("{remote}/m/{name}");
-    let http = build_http_client(4, auth)?;
-    let resp = http.get(&url).send().await?;
-    if !resp.status().is_success() {
-        bail!("GET {url} returned {}", resp.status());
+impl<'a> Remote<'a> {
+    pub fn new(url: &'a str, auth: &'a HttpAuth) -> Self {
+        Self {
+            url: url.trim_end_matches('/'),
+            auth,
+        }
     }
-    let bytes = resp.bytes().await?;
-    Manifest::from_bytes(&bytes).with_context(|| format!("decode manifest {name}"))
+
+    fn manifest_url(&self, name: &str) -> String {
+        format!("{}/m/{name}", self.url)
+    }
+
+    /// Whether the remote has a tree by this name; looking it up keeps it from expiring.
+    pub async fn manifest_exists(&self, name: &str) -> Result<bool> {
+        let url = self.manifest_url(name);
+        let resp = build_http_client(4, self.auth)?.head(&url).send().await?;
+        if resp.status().is_success() {
+            Ok(true)
+        } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            Ok(false)
+        } else {
+            bail!("HEAD {url} returned {}", resp.status());
+        }
+    }
+
+    /// Fetches the remote's current version of a named tree. Never cached locally: a name can be
+    /// republished with other contents, and only the version the remote serves has its blobs kept.
+    pub async fn fetch_manifest(&self, name: &str) -> Result<Manifest> {
+        let url = self.manifest_url(name);
+        let resp = build_http_client(4, self.auth)?.get(&url).send().await?;
+        if !resp.status().is_success() {
+            bail!("GET {url} returned {}", resp.status());
+        }
+        let bytes = resp.bytes().await?;
+        Manifest::from_bytes(&bytes).with_context(|| format!("decode manifest {name}"))
+    }
 }
 
 fn url_encode(s: &str) -> String {
@@ -282,7 +310,6 @@ fn url_encode(s: &str) -> String {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            use std::fmt::Write as _;
             let _ = write!(&mut out, "%{b:02X}");
         }
     }

@@ -10,11 +10,29 @@ use crate::blob_store::BlobStore;
 use crate::manifest::Manifest;
 use crate::vfs::{CloudCacheFs, FsStatsSnapshot};
 
+/// How file locks behave on an NFS mount (FUSE mounts always lock locally).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum NfsLocking {
+    /// The kernel handles flock/fcntl locally, which tools like cargo need.
+    Local,
+    /// Locking calls fail; the default for mounts no tool locks files on.
+    Off,
+}
+
 pub struct MountedTree {
     pub mountpoint: PathBuf,
     dirty_dir: PathBuf,
     fs: CloudCacheFs,
     backend: MountBackend,
+}
+
+impl std::fmt::Debug for MountedTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountedTree")
+            .field("mountpoint", &self.mountpoint)
+            .field("dirty_dir", &self.dirty_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 enum MountBackend {
@@ -36,7 +54,7 @@ impl MountedTree {
         blobs: Arc<BlobStore>,
         mountpoint: PathBuf,
         dirty_dir: PathBuf,
-        locallocks: bool,
+        locking: NfsLocking,
     ) -> Result<Self> {
         std::fs::create_dir_all(&mountpoint)
             .with_context(|| format!("create mountpoint {}", mountpoint.display()))?;
@@ -72,11 +90,11 @@ impl MountedTree {
             let _ = listener.handle_forever().await;
         });
 
-        let opts = if locallocks {
-            format!("locallocks,vers=3,tcp,port={port},mountport={port}")
-        } else {
-            format!("nolocks,vers=3,tcp,port={port},mountport={port}")
+        let locks = match locking {
+            NfsLocking::Local => "locallocks",
+            NfsLocking::Off => "nolocks",
         };
+        let opts = format!("{locks},vers=3,tcp,port={port},mountport={port}");
 
         let mount_cmd = if cfg!(target_os = "macos") {
             "/sbin/mount_nfs"

@@ -8,9 +8,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::blob_store::HttpAuth;
 use crate::config::Config;
-use crate::daemon::{DaemonReq, DaemonResp, ensure_daemon_running, send_request};
+use crate::daemon::{DaemonReq, ensure_daemon_running, send_request};
 use crate::manifest::{IngestOptions, ingest_dir_with_grafts};
-use crate::push::{push_manifest, remote_manifest_exists};
+use crate::push::{Remote, push_manifest};
 use crate::recipes::{self, CacheKey, RECIPES, Recipe};
 use crate::workspace::{self, Members};
 
@@ -42,6 +42,13 @@ pub fn find_real_binary(tool: &str, shim_dir: &Path) -> Result<PathBuf> {
     bail!("could not find real `{tool}` binary in PATH")
 }
 
+/// Whether a miss shares the tree it installed with other machines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sharing {
+    Push,
+    Off,
+}
+
 /// Recipe-driven install sync (RFD0002):
 /// - If the tree for this project's key exists on the remote, lazily mounts it at the recipe's
 ///   output directory via the background daemon and runs the recipe's fixup, skipping the install.
@@ -50,7 +57,7 @@ pub async fn sync_tree(
     tool: &str,
     project_dir: &Path,
     extra_args: &[String],
-    no_push: bool,
+    sharing: Sharing,
 ) -> Result<()> {
     let recipe = recipes::recipe_for(tool)?;
     let cfg = Config::load()?;
@@ -75,7 +82,8 @@ pub async fn sync_tree(
     let output = project_dir.join(recipe.output_dir);
     let uv = find("uv");
 
-    if remote_manifest_exists(&remote_url, &auth, &key.name)
+    if Remote::new(&remote_url, &auth)
+        .manifest_exists(&key.name)
         .await
         .unwrap_or(false)
     {
@@ -92,7 +100,7 @@ pub async fn sync_tree(
     let publishable = recipes::prepare(recipe, project_dir, &key, uv.as_deref())?;
     run_real(&real_bin, project_dir, extra_args)?;
 
-    if no_push || !output.is_dir() {
+    if sharing == Sharing::Off || !output.is_dir() {
         return Ok(());
     }
     // The install succeeded: failing to share it only costs the next machine a miss.
@@ -197,11 +205,8 @@ async fn mount_hit(
         },
     )
     .await?;
-    match resp {
-        DaemonResp::Ok { message } => eprintln!("cloudcache: {message}"),
-        DaemonResp::Err { error } => bail!("mount failed: {error}"),
-        other => bail!("unexpected daemon response: {other:?}"),
-    }
+    let message = resp.into_message().context("mount failed")?;
+    eprintln!("cloudcache: {message}");
     let fixed = restore_members(recipe, project_dir, output)
         .and_then(|()| recipes::after_mount(recipe, project_dir, key, uv));
     if let Err(e) = fixed {
@@ -248,6 +253,19 @@ impl std::fmt::Display for ToolFailed {
 
 impl std::error::Error for ToolFailed {}
 
+impl ToolFailed {
+    /// A failed process's status as a shell reports it: its exit code, or 128 plus its signal.
+    pub fn from_status(status: std::process::ExitStatus) -> Self {
+        let code = status
+            .code()
+            .or_else(|| status.signal().map(|s| 128 + s))
+            .unwrap_or(1);
+        Self {
+            code: u8::try_from(code).unwrap_or(1),
+        }
+    }
+}
+
 fn run_real(real_bin: &Path, cwd: &Path, args: &[String]) -> Result<()> {
     let status = Command::new(real_bin)
         .args(args)
@@ -257,14 +275,7 @@ fn run_real(real_bin: &Path, cwd: &Path, args: &[String]) -> Result<()> {
     if status.success() {
         return Ok(());
     }
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|s| 128 + s))
-        .unwrap_or(1);
-    Err(ToolFailed {
-        code: u8::try_from(code).unwrap_or(1),
-    }
-    .into())
+    Err(ToolFailed::from_status(status).into())
 }
 
 /// Install a transparent POSIX shim for every recipe, plus the `cargo` shim, into `shim_dir`.

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,7 +18,7 @@ use parking_lot::{Mutex, RwLock};
 use crate::blob_store::{BlobStore, FileInBlob, read_exact_slice, read_file_range};
 use crate::manifest::{BlobEncoding, BlobHash, EntryKind, Manifest, ManifestEntry};
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct FsStats {
     pub lookups: AtomicU64,
     pub getattrs: AtomicU64,
@@ -104,6 +104,16 @@ pub struct CloudCacheFs {
     pub stats: Arc<FsStats>,
 }
 
+impl std::fmt::Debug for CloudCacheFs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudCacheFs")
+            .field("dirty_dir", &self.dirty_dir)
+            .field("uid", &self.uid)
+            .field("gid", &self.gid)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CloudCacheFs {
     pub fn from_manifest(
         manifest: Manifest,
@@ -167,7 +177,7 @@ impl CloudCacheFs {
             }
         }
 
-        let (uid, gid) = current_uid_gid();
+        let Owner { uid, gid } = current_owner();
         let stats = FsStats::default();
         stats
             .total_files_in_tree
@@ -195,12 +205,7 @@ impl CloudCacheFs {
             let tree = self.tree.read();
             tree.inodes
                 .values()
-                .filter_map(|inode| match &inode.kind {
-                    InodeKind::File(FileBacking::Dirty { path, .. }) => {
-                        Some((inode.id, path.clone()))
-                    }
-                    _ => None,
-                })
+                .filter_map(|inode| inode.kind.dirty_path().map(|path| (inode.id, path.clone())))
                 .collect()
         };
 
@@ -246,10 +251,9 @@ impl CloudCacheFs {
                         size,
                     }
                 }
-                InodeKind::Symlink { target } => InodeKind::Symlink {
+                InodeKind::Symlink { target } => EntryKind::Symlink {
                     target: target.clone(),
-                }
-                .into_entry_kind(),
+                },
             };
             entries.push(ManifestEntry {
                 id,
@@ -293,7 +297,7 @@ impl CloudCacheFs {
     }
 
     async fn ensure_dirty(&self, id: u64) -> Result<PathBuf, nfsstat3> {
-        let existing = {
+        let file = {
             let tree = self.tree.read();
             let inode = tree.inodes.get(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
             match &inode.kind {
@@ -303,75 +307,30 @@ impl CloudCacheFs {
                     encoding,
                     blob_offset,
                     size,
-                }) => (*blob_hash, *encoding, *blob_offset, *size),
-                _ => return Err(nfsstat3::NFS3ERR_ISDIR),
+                }) => FileInBlob {
+                    blob: *blob_hash,
+                    encoding: *encoding,
+                    blob_offset: *blob_offset,
+                    size: *size,
+                },
+                InodeKind::Dir { .. } | InodeKind::Symlink { .. } => {
+                    return Err(nfsstat3::NFS3ERR_ISDIR);
+                }
             }
         };
-
-        let (blob_hash, encoding, blob_offset, size) = existing;
         // Stage copy-on-write materialization into a unique temp file so concurrent writes
         // racing on the same clean inode can never overwrite a winner's dirty file.
         let seq = self.cow_seq.fetch_add(1, Ordering::Relaxed);
         let tmp = self.dirty_dir.join(format!("{id}.cow.{seq}"));
-        if size == 0 {
-            tokio::fs::write(&tmp, &[])
-                .await
-                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-        } else {
-            let src = self
-                .blobs
-                .ensure_local(blob_hash, encoding)
-                .await
-                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            if blob_offset == 0
-                && tokio::fs::metadata(&src)
-                    .await
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-                    == size
-            {
-                tokio::fs::copy(&src, &tmp)
-                    .await
-                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            } else {
-                let bytes = tokio::task::spawn_blocking(move || {
-                    read_exact_slice(&src, blob_offset, size as usize)
-                })
-                .await
-                .map_err(|_| nfsstat3::NFS3ERR_IO)?
-                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-                tokio::fs::write(&tmp, &bytes)
-                    .await
-                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            }
+        if let Err(err) = self.copy_out(file, &tmp).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
         }
-
-        let dst = self.dirty_path(id);
-        let outcome = {
-            let mut tree = self.tree.write();
-            let inode = tree.inodes.get_mut(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-            match &inode.kind {
-                InodeKind::File(FileBacking::Dirty { path, .. }) => Ok((path.clone(), true)),
-                InodeKind::File(FileBacking::Blob { .. }) => {
-                    if fs::rename(&tmp, &dst).is_err() {
-                        Err(nfsstat3::NFS3ERR_IO)
-                    } else {
-                        inode.kind = InodeKind::File(FileBacking::Dirty {
-                            path: dst.clone(),
-                            size,
-                        });
-                        Ok((dst, false))
-                    }
-                }
-                _ => Err(nfsstat3::NFS3ERR_ISDIR),
-            }
-        };
-        match outcome {
-            Ok((winner, discard_tmp)) => {
-                if discard_tmp {
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                }
-                Ok(winner)
+        match self.install_dirty(id, &tmp, file.size) {
+            Ok(Installed::Ours(path)) => Ok(path),
+            Ok(Installed::Theirs(path)) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                Ok(path)
             }
             Err(err) => {
                 let _ = tokio::fs::remove_file(&tmp).await;
@@ -379,13 +338,78 @@ impl CloudCacheFs {
             }
         }
     }
+
+    /// Writes a file's current contents from its blob to `dest`.
+    async fn copy_out(&self, file: FileInBlob, dest: &Path) -> Result<(), nfsstat3> {
+        let io = |_| nfsstat3::NFS3ERR_IO;
+        if file.size == 0 {
+            return tokio::fs::write(dest, &[]).await.map_err(io);
+        }
+        let src = self
+            .blobs
+            .ensure_local(file.blob, file.encoding)
+            .await
+            .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+        let whole_blob = file.blob_offset == 0
+            && tokio::fs::metadata(&src)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0)
+                == file.size;
+        if whole_blob {
+            return tokio::fs::copy(&src, dest).await.map(|_| ()).map_err(io);
+        }
+        let bytes = tokio::task::spawn_blocking(move || {
+            read_exact_slice(&src, file.blob_offset, file.size as usize)
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)?
+        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+        tokio::fs::write(dest, &bytes).await.map_err(io)
+    }
+
+    /// Makes the copy at `tmp` the inode's dirty file, unless a concurrent write got there first.
+    fn install_dirty(&self, id: u64, tmp: &Path, size: u64) -> Result<Installed, nfsstat3> {
+        let dst = self.dirty_path(id);
+        let mut tree = self.tree.write();
+        let inode = tree.inodes.get_mut(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+        match &inode.kind {
+            InodeKind::File(FileBacking::Dirty { path, .. }) => Ok(Installed::Theirs(path.clone())),
+            InodeKind::File(FileBacking::Blob { .. }) => {
+                fs::rename(tmp, &dst).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                inode.kind = InodeKind::File(FileBacking::Dirty {
+                    path: dst.clone(),
+                    size,
+                });
+                Ok(Installed::Ours(dst))
+            }
+            InodeKind::Dir { .. } | InodeKind::Symlink { .. } => Err(nfsstat3::NFS3ERR_ISDIR),
+        }
+    }
+}
+
+/// Whose copy became an inode's dirty file.
+enum Installed {
+    Ours(PathBuf),
+    Theirs(PathBuf),
 }
 
 impl InodeKind {
-    fn into_entry_kind(self) -> EntryKind {
+    /// The local copy of a file written through the mount, if this is one.
+    fn dirty_path(&self) -> Option<&PathBuf> {
         match self {
-            InodeKind::Symlink { target } => EntryKind::Symlink { target },
-            _ => unreachable!(),
+            InodeKind::File(FileBacking::Dirty { path, .. }) => Some(path),
+            InodeKind::File(FileBacking::Blob { .. })
+            | InodeKind::Dir { .. }
+            | InodeKind::Symlink { .. } => None,
+        }
+    }
+
+    /// A directory's children, or `NFS3ERR_NOTDIR`.
+    fn children(&self) -> Result<&HashMap<Vec<u8>, u64>, nfsstat3> {
+        match self {
+            InodeKind::Dir { children } => Ok(children),
+            InodeKind::File(_) | InodeKind::Symlink { .. } => Err(nfsstat3::NFS3ERR_NOTDIR),
         }
     }
 }
@@ -411,12 +435,11 @@ impl NFSFileSystem for CloudCacheFs {
         if name == b".." {
             return Ok(dir.parent_id);
         }
-        match &dir.kind {
-            InodeKind::Dir { children } => {
-                children.get(name).copied().ok_or(nfsstat3::NFS3ERR_NOENT)
-            }
-            _ => Err(nfsstat3::NFS3ERR_NOTDIR),
-        }
+        dir.kind
+            .children()?
+            .get(name)
+            .copied()
+            .ok_or(nfsstat3::NFS3ERR_NOENT)
     }
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
@@ -565,10 +588,7 @@ impl NFSFileSystem for CloudCacheFs {
         let existing_id = {
             let tree = self.tree.read();
             let dir = tree.inodes.get(&dirid).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-            match &dir.kind {
-                InodeKind::Dir { children } => children.get(&name).copied(),
-                _ => return Err(nfsstat3::NFS3ERR_NOTDIR),
-            }
+            dir.kind.children()?.get(&name).copied()
         };
 
         if let Some(id) = existing_id {
@@ -631,13 +651,8 @@ impl NFSFileSystem for CloudCacheFs {
         {
             let tree = self.tree.read();
             let dir = tree.inodes.get(&dirid).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-            match &dir.kind {
-                InodeKind::Dir { children } => {
-                    if children.contains_key(&name) {
-                        return Err(nfsstat3::NFS3ERR_EXIST);
-                    }
-                }
-                _ => return Err(nfsstat3::NFS3ERR_NOTDIR),
+            if dir.kind.children()?.contains_key(&name) {
+                return Err(nfsstat3::NFS3ERR_EXIST);
             }
         }
         let (id, _) = self.create(dirid, filename, sattr3::default()).await?;
@@ -717,13 +732,9 @@ impl NFSFileSystem for CloudCacheFs {
                 dir.mtime = now_nfstime();
             }
 
-            match tree.inodes.remove(&target_id) {
-                Some(Inode {
-                    kind: InodeKind::File(FileBacking::Dirty { path, .. }),
-                    ..
-                }) => Some(path),
-                _ => None,
-            }
+            tree.inodes
+                .remove(&target_id)
+                .and_then(|inode| inode.kind.dirty_path().cloned())
         };
 
         if let Some(p) = dirty_to_unlink {
@@ -776,13 +787,9 @@ impl NFSFileSystem for CloudCacheFs {
             if let Some(old_id) = replaced_id
                 && old_id != moved_id
             {
-                match tree.inodes.remove(&old_id) {
-                    Some(Inode {
-                        kind: InodeKind::File(FileBacking::Dirty { path, .. }),
-                        ..
-                    }) => Some(path),
-                    _ => None,
-                }
+                tree.inodes
+                    .remove(&old_id)
+                    .and_then(|inode| inode.kind.dirty_path().cloned())
             } else {
                 None
             }
@@ -879,7 +886,7 @@ impl NFSFileSystem for CloudCacheFs {
         let inode = tree.inodes.get(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         match &inode.kind {
             InodeKind::Symlink { target } => Ok(target.as_slice().into()),
-            _ => Err(nfsstat3::NFS3ERR_INVAL),
+            InodeKind::Dir { .. } | InodeKind::File(_) => Err(nfsstat3::NFS3ERR_INVAL),
         }
     }
 }
@@ -894,12 +901,14 @@ fn now_nfstime() -> nfstime3 {
     }
 }
 
-fn current_uid_gid() -> (u32, u32) {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(home) = std::env::var("HOME")
-        && let Ok(meta) = fs::metadata(home)
-    {
-        return (meta.uid(), meta.gid());
-    }
-    (501, 20)
+/// Who owns the files a mount shows: the user running it.
+struct Owner {
+    uid: u32,
+    gid: u32,
+}
+
+fn current_owner() -> Owner {
+    // SAFETY: getuid and getgid take no arguments, touch no memory, and always succeed.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    Owner { uid, gid }
 }

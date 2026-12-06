@@ -13,8 +13,8 @@ use tokio::sync::Mutex;
 use crate::blob_store::{BlobStore, CacheStatsSnapshot, HttpAuth};
 use crate::config::Config;
 use crate::manifest::Manifest;
-use crate::mount::MountedTree;
-use crate::push::{fetch_remote_manifest, remote_manifest_exists};
+use crate::mount::{MountedTree, NfsLocking};
+use crate::push::Remote;
 use crate::vfs::FsStatsSnapshot;
 
 pub fn socket_path() -> Result<PathBuf> {
@@ -93,6 +93,30 @@ pub enum DaemonResp {
     Err { error: String },
 }
 
+impl DaemonResp {
+    /// The message of a request that answers with one (mount, unmount, stop).
+    pub fn into_message(self) -> Result<String> {
+        match self {
+            Self::Ok { message } => Ok(message),
+            Self::Err { error } => bail!("{error}"),
+            unexpected @ (Self::Pong { .. } | Self::Status { .. }) => {
+                bail!("unexpected daemon response: {unexpected:?}")
+            }
+        }
+    }
+
+    /// The answer to a status request.
+    pub fn into_status(self) -> Result<DaemonStatus> {
+        match self {
+            Self::Status { data } => Ok(data),
+            Self::Err { error } => bail!("{error}"),
+            unexpected @ (Self::Pong { .. } | Self::Ok { .. }) => {
+                bail!("unexpected daemon response: {unexpected:?}")
+            }
+        }
+    }
+}
+
 struct ActiveMount {
     label: String,
     /// The remote tree name when mounted with `manifest_name`; its lease is refreshed.
@@ -123,7 +147,7 @@ async fn refresh_leases(state: &Arc<Mutex<DaemonState>>) {
     };
     let Some(remote) = remote else { return };
     for name in names {
-        match remote_manifest_exists(&remote, &auth, &name).await {
+        match Remote::new(&remote, &auth).manifest_exists(&name).await {
             Ok(true) => eprintln!("cloudcache daemon: refreshed lease on {name}"),
             Ok(false) => eprintln!(
                 "cloudcache daemon: tree {name} no longer exists remotely; reads of files not yet cached may fail"
@@ -383,7 +407,7 @@ async fn handle_mount(
         let remote_url = remote
             .as_deref()
             .context("cannot fetch remote manifest without `remote` configured")?;
-        fetch_remote_manifest(remote_url, &auth, name).await?
+        Remote::new(remote_url, &auth).fetch_manifest(name).await?
     } else if let Some(p) = &manifest_path {
         Manifest::read_from_file(p)?
     } else {
@@ -400,7 +424,8 @@ async fn handle_mount(
         .join("dirty")
         .join(format!("daemon-{}-{mount_id}", std::process::id()));
 
-    let tree = MountedTree::mount(manifest, blobs, mp.clone(), dirty_dir, true).await?;
+    let tree =
+        MountedTree::mount(manifest, blobs, mp.clone(), dirty_dir, NfsLocking::Local).await?;
     guard.mounts.insert(
         mp.clone(),
         ActiveMount {

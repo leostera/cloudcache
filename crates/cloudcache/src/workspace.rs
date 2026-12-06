@@ -274,7 +274,10 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
         } else if file_type.is_symlink() {
             symlink(fs::read_link(entry.path())?, &to)?;
         } else if file_type.is_file() {
-            files.push((entry.into_path(), to));
+            files.push(FileCopy {
+                from: entry.into_path(),
+                to,
+            });
             if files.len() == BATCH {
                 copy_files(&files)?;
                 files.clear();
@@ -284,10 +287,16 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     copy_files(&files)
 }
 
-fn copy_files(files: &[(PathBuf, PathBuf)]) -> Result<()> {
+/// A file to copy into the stage.
+struct FileCopy {
+    from: PathBuf,
+    to: PathBuf,
+}
+
+fn copy_files(files: &[FileCopy]) -> Result<()> {
     const WORKERS: usize = 8;
-    fn copy(chunk: &[(PathBuf, PathBuf)]) -> Result<()> {
-        for (from, to) in chunk {
+    fn copy(chunk: &[FileCopy]) -> Result<()> {
+        for FileCopy { from, to } in chunk {
             // Reserve the name in our private stage. Even on a case-folding volume, a
             // file cannot overwrite a symlink or a file created by another worker.
             fs::File::create_new(to)?;
