@@ -4,7 +4,7 @@
 import { blake3 } from "@noble/hashes/blake3.js";
 import { Hono, type Context } from "hono";
 import { renderDashboardPage, uiAsset } from "../ui/page.js";
-import { accessConfig, verifyAccessJwt } from "./access.js";
+import { AccessKeysUnavailable, accessConfig, verifyAccessJwt } from "./access.js";
 import type { RootKind } from "../stats/stats.js";
 import { type BlobRef, type CloudCacheLedger, type LedgerEnv, blobKey, rootKey, stagingKey } from "./ledger.js";
 import { ManifestDecodeError, manifestBlobRefs, toHex } from "./manifest.js";
@@ -94,7 +94,12 @@ async function authorize(request: Request, env: CloudCacheEnv, challenge: Challe
       return new Response("misconfigured: AUTH_MODE=access needs ACCESS_TEAM_DOMAIN and ACCESS_AUD", { status: 503 });
     }
     const token = request.headers.get("cf-access-jwt-assertion");
-    if (token !== null && (await verifyAccessJwt(token, config)) !== null) return null;
+    try {
+      if (token !== null && (await verifyAccessJwt(token, config)) !== null) return null;
+    } catch (error) {
+      if (error instanceof AccessKeysUnavailable) return new Response(error.message, { status: 503, headers: { "retry-after": "5" } });
+      throw error;
+    }
     return new Response("unauthorized: no valid Cloudflare Access token", { status: 401 });
   }
   if (env.AUTH_MODE === "none") return null;

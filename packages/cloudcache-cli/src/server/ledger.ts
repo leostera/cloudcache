@@ -698,7 +698,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
       )
       .toArray();
     const toolNames = new Set<string>([...toolRoots.map((r) => String(r["tool"])), ...toolUse.keys()]);
-    const tools = [...toolNames].sort().map((tool) => {
+    const tools = [...toolNames].sort((a, b) => a.localeCompare(b)).map((tool) => {
       const r = toolRoots.find((x) => String(x["tool"]) === tool);
       return {
         tool,

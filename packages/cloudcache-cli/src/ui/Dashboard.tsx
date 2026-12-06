@@ -10,6 +10,10 @@ import { useMemo, useState, type ReactNode } from "react";
 import type { LedgerStats } from "../stats/stats.js";
 import { formatBytes, formatPercent, formatRelative } from "./format.js";
 
+/** A collection deletes at most a few thousand objects; past this it is reported as failed. */
+const COLLECT_TIMEOUT_MS = 60_000;
+const STATS_TIMEOUT_MS = 15_000;
+
 export type DashboardProps = Readonly<{ stats: LedgerStats; instance: string }>;
 
 const ALL_TOOLS = "all";
@@ -19,19 +23,28 @@ export function Dashboard(props: DashboardProps): ReactNode {
   const [status, setStatus] = useState<string | null>(null);
 
   const collect = async (): Promise<void> => {
-    setStatus(null);
-    const response = await fetch("/api/admin/collect", { method: "POST", headers: { "x-cloudcache-request": "1" } });
-    if (!response.ok) {
-      setStatus(`Collection failed: ${response.status} ${await response.text()}`);
-      return;
+    setStatus("Collecting…");
+    try {
+      const response = await fetch("/api/admin/collect", {
+        method: "POST",
+        headers: { "x-cloudcache-request": "1" },
+        signal: AbortSignal.timeout(COLLECT_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        setStatus(`Collection failed: ${response.status} ${await response.text()}`);
+        return;
+      }
+      const run = (await response.json()) as { bytesFreed: number; rootsExpired: number; blobsDeleted: number } | null;
+      setStatus(
+        run === null
+          ? "Still indexing existing objects."
+          : `Freed ${formatBytes(run.bytesFreed)}: ${run.rootsExpired} roots expired, ${run.blobsDeleted} blobs deleted.`,
+      );
+      const refreshed = await fetch("/api/stats", { signal: AbortSignal.timeout(STATS_TIMEOUT_MS) });
+      if (refreshed.ok) setStats((await refreshed.json()) as LedgerStats);
+    } catch (error) {
+      setStatus(`Collection failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const run = (await response.json()) as { bytesFreed: number; rootsExpired: number; blobsDeleted: number } | null;
-    setStatus(
-      run === null
-        ? "Still indexing existing objects."
-        : `Freed ${formatBytes(run.bytesFreed)}: ${run.rootsExpired} roots expired, ${run.blobsDeleted} blobs deleted.`,
-    );
-    setStats((await (await fetch("/api/stats")).json()) as LedgerStats);
   };
 
   const { now } = stats;
@@ -170,7 +183,7 @@ function ToolsTable({ stats }: { stats: LedgerStats }): ReactNode {
 function TreesTable({ stats }: { stats: LedgerStats }): ReactNode {
   const [query, setQuery] = useState("");
   const [tool, setTool] = useState<string | null>(ALL_TOOLS);
-  const tools = useMemo(() => [...new Set(stats.trees.map((t) => t.tool))].sort(), [stats.trees]);
+  const tools = useMemo(() => [...new Set(stats.trees.map((t) => t.tool))].sort((a, b) => a.localeCompare(b)), [stats.trees]);
   const visible = stats.trees.filter(
     (t) => (tool === ALL_TOOLS || tool === null || t.tool === tool) && t.name.includes(query.trim()),
   );

@@ -14,7 +14,7 @@ export type AccessConfig = Readonly<{
 /** Who Access let through: a person's email, or a service token's client ID. */
 export type AccessIdentity = Readonly<{ email?: string; serviceToken?: string }>;
 
-export type FetchLike = (url: string) => Promise<Response>;
+export type FetchLike = (url: string, init?: { signal?: AbortSignal }) => Promise<Response>;
 
 export const TEAM_DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$/;
 export const AUD_TAG = /^[0-9a-f]{64}$/;
@@ -24,9 +24,16 @@ const CLOCK_SKEW_S = 60;
 const KEYS_TTL_MS = 60 * 60 * 1000;
 /** An unknown key ID refetches the keys (Access rotates them), at most this often. */
 const REFETCH_MIN_MS = 30 * 1000;
+/** Every request waits on a key fetch, so it may not hang. */
+const FETCH_TIMEOUT_MS = 5 * 1000;
 
 type KeySet = { keys: Map<string, CryptoKey>; fetchedAt: number };
 const keySets = new Map<string, KeySet>();
+/** One key fetch per team at a time; concurrent requests share it. */
+const inFlight = new Map<string, Promise<KeySet>>();
+
+/** The team's keys could not be fetched and none were cached: authorization cannot be decided. */
+export class AccessKeysUnavailable extends Error {}
 
 type JwtHeader = { alg?: unknown; kid?: unknown };
 type JwtClaims = {
@@ -48,7 +55,7 @@ function base64UrlJson(part: string): unknown {
 }
 
 async function fetchKeys(teamDomain: string, fetchFn: FetchLike, now: number): Promise<KeySet> {
-  const res = await fetchFn(`https://${teamDomain}/cdn-cgi/access/certs`);
+  const res = await fetchFn(`https://${teamDomain}/cdn-cgi/access/certs`, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`Access certs: HTTP ${res.status}`);
   const body = (await res.json()) as { keys?: (JsonWebKey & { kid?: string })[] };
   const keys = new Map<string, CryptoKey>();
@@ -62,10 +69,32 @@ async function fetchKeys(teamDomain: string, fetchFn: FetchLike, now: number): P
   return set;
 }
 
+/**
+ * Refetches the team's keys, sharing a fetch already in flight. If the fetch fails, the keys
+ * already cached keep verifying (they were valid, and Access rotates keys with overlap).
+ */
+async function refreshKeys(teamDomain: string, fetchFn: FetchLike, now: number): Promise<KeySet> {
+  let pending = inFlight.get(teamDomain);
+  if (pending === undefined) {
+    pending = fetchKeys(teamDomain, fetchFn, now).finally(() => inFlight.delete(teamDomain));
+    inFlight.set(teamDomain, pending);
+  }
+  try {
+    return await pending;
+  } catch (error) {
+    const cached = keySets.get(teamDomain);
+    if (cached === undefined) throw new AccessKeysUnavailable(`cannot fetch Access keys for ${teamDomain}: ${String(error)}`);
+    console.warn(JSON.stringify({ message: "Access key refresh failed; using cached keys", teamDomain, error: String(error) }));
+    // Back off: the next attempt waits as long as an unknown key ID would.
+    cached.fetchedAt = Math.max(cached.fetchedAt, now - KEYS_TTL_MS + REFETCH_MIN_MS);
+    return cached;
+  }
+}
+
 async function keyFor(config: AccessConfig, kid: string, fetchFn: FetchLike, now: number): Promise<CryptoKey | null> {
   let set = keySets.get(config.teamDomain);
-  if (set === undefined || now - set.fetchedAt > KEYS_TTL_MS) set = await fetchKeys(config.teamDomain, fetchFn, now);
-  if (!set.keys.has(kid) && now - set.fetchedAt > REFETCH_MIN_MS) set = await fetchKeys(config.teamDomain, fetchFn, now);
+  if (set === undefined || now - set.fetchedAt > KEYS_TTL_MS) set = await refreshKeys(config.teamDomain, fetchFn, now);
+  if (!set.keys.has(kid) && now - set.fetchedAt > REFETCH_MIN_MS) set = await refreshKeys(config.teamDomain, fetchFn, now);
   return set.keys.get(kid) ?? null;
 }
 
@@ -73,7 +102,7 @@ async function keyFor(config: AccessConfig, kid: string, fetchFn: FetchLike, now
 export async function verifyAccessJwt(
   token: string,
   config: AccessConfig,
-  fetchFn: FetchLike = (url) => fetch(url),
+  fetchFn: FetchLike = (url, init) => fetch(url, init),
   now: number = Date.now(),
 ): Promise<AccessIdentity | null> {
   const parts = token.split(".");

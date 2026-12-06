@@ -138,7 +138,7 @@ describe("usage ledger", () => {
 
     await push(w, a, "pnpm-tree-a");
     await push(w, b, "pnpm-tree-b");
-    expect((await stats(w)).trees.map((t) => t.name).sort()).toEqual(["pnpm-tree-a", "pnpm-tree-b"]);
+    expect((await stats(w)).trees.map((t) => t.name).sort((a, b) => a.localeCompare(b))).toEqual(["pnpm-tree-a", "pnpm-tree-b"]);
 
     // B is used on day 20; A is never used again. On day 35 only A is past 30 days.
     await advance(w, 20 * DAY);

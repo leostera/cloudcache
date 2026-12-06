@@ -121,11 +121,7 @@ echo 'export const greeting = "hello from cloudcache";' > node_modules/demo-pkg/
         return stats.trees[0]?.hits ?? 0;
       };
       const hitsAfterMount = await hitsOf();
-      const deadline = Date.now() + 15_000;
-      while ((await hitsOf()) <= hitsAfterMount && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      expect(await hitsOf()).toBeGreaterThan(hitsAfterMount);
+      await expect.poll(hitsOf, { timeout: 15_000, interval: 200 }).toBeGreaterThan(hitsAfterMount);
 
       // Daemon status reports active mount + shared cache stats.
       const statusRes = await runBin(CLOUDCACHE_BIN, ["status", "--json"], { env: baseEnv });
