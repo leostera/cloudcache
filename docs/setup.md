@@ -137,7 +137,8 @@ To change that, set options in the backend's `cloudflare.config.ts` and redeploy
 worker: cloudcache({
   // ...
   retentionDays: 14,   // default 30
-  maxStorageGb: 200,   // optional: least recently used trees go first past this
+  maxStorageGb: 200,   // optional: least recently used trees go first past this,
+                       // except trees used within the last day (mounted ones)
 }),
 ```
 

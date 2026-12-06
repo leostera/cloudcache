@@ -54,9 +54,12 @@ export type CloudCacheOptions<E extends Entrypoint = Entrypoint> = Readonly<{
     /** The Access application's Application Audience (AUD) tag (Overview tab in Zero Trust). */
     aud: string;
   }>;
-  /** Days a tree or Bazel action may go unused before collection expires it. Defaults to 30. */
+  /** Days a tree or Bazel action may go unused before collection expires it. Defaults to 30; at least 1. */
   retentionDays?: number;
-  /** Optional storage budget: least recently used roots expire first while the bucket exceeds it. */
+  /**
+   * Optional storage budget: least recently used roots expire first while the bucket exceeds it.
+   * Roots used within the last day (every mounted tree) never do, so the bucket may stay over it.
+   */
   maxStorageGb?: number;
   /** Workers compatibility date. Defaults to the date this release is tested with. */
   compatibilityDate?: string;
@@ -135,8 +138,9 @@ export function cloudcache<E extends Entrypoint>(options: CloudCacheOptions<E>):
     }
   }
 
-  if (options.retentionDays !== undefined && !(Number.isFinite(options.retentionDays) && options.retentionDays >= 0)) {
-    throw new RangeError(`cloudcache: retentionDays must be a non-negative number, got ${String(options.retentionDays)}`);
+  if (options.retentionDays !== undefined && !(Number.isFinite(options.retentionDays) && options.retentionDays >= 1)) {
+    // A shorter window would expire mounted trees between two daemon heartbeats (RFD0003).
+    throw new RangeError(`cloudcache: retentionDays must be at least 1, got ${String(options.retentionDays)}`);
   }
   if (options.maxStorageGb !== undefined && !(Number.isFinite(options.maxStorageGb) && options.maxStorageGb > 0)) {
     throw new RangeError(`cloudcache: maxStorageGb must be a positive number, got ${String(options.maxStorageGb)}`);

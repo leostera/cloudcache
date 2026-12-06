@@ -194,12 +194,35 @@ describe("usage ledger", () => {
     await push(w, old, "pnpm-old");
     await advance(w, 60 * 1000);
     await push(w, recent, "pnpm-recent");
-    await advance(w, 2 * 60 * 60 * 1000);
+    await advance(w, 2 * DAY);
 
     const result = await collect(w);
     expect(result.rootsExpired).toBe(1);
     expect(await status(`${w.apiUrl}/m/pnpm-old`, { method: "HEAD" })).toBe(404);
     expect(await status(`${w.apiUrl}/m/pnpm-recent`, { method: "HEAD" })).toBe(200);
+  });
+
+  test("the storage budget never expires a tree used within the last day, such as a mounted one", async () => {
+    // specs/mount-retention.spock: a daemon's heartbeat keeps its tree inside the protection window.
+    const { dir, w } = await setup({ maxStorageGb: (96 * 1024) / 1024 ** 3 });
+    const mounted = await makeTree(dir, "mounted", { data: randomBytes(64 * 1024) });
+    const idle = await makeTree(dir, "idle", { data: randomBytes(64 * 1024) });
+    await push(w, mounted, "pnpm-mounted");
+    await push(w, idle, "pnpm-idle");
+    await advance(w, 2 * DAY);
+    // The heartbeat: the older tree is now the most recently used.
+    expect(await status(`${w.apiUrl}/m/pnpm-mounted`, { method: "HEAD" })).toBe(200);
+    await advance(w, 6 * 60 * 60 * 1000);
+
+    expect((await collect(w)).rootsExpired).toBe(1);
+    expect(await status(`${w.apiUrl}/m/pnpm-idle`, { method: "HEAD" })).toBe(404);
+
+    // Over budget with only protected trees left: nothing more expires.
+    const again = await makeTree(dir, "again", { data: randomBytes(64 * 1024) });
+    await push(w, again, "pnpm-again");
+    expect((await collect(w)).rootsExpired).toBe(0);
+    expect(await status(`${w.apiUrl}/m/pnpm-mounted`, { method: "HEAD" })).toBe(200);
+    expect(await status(`${w.apiUrl}/m/pnpm-again`, { method: "HEAD" })).toBe(200);
   });
 
   test("a bucket that predates the ledger is indexed, and serves meanwhile", async () => {

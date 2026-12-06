@@ -157,7 +157,9 @@ between the R2 put and `publish` is a harmless miss.
 
 1. Skip unless the ledger is *complete* (see Migration).
 2. Expire roots with `last_used_at < now - retentionDays`. If `maxStorageGb` is set and live bytes
-   exceed it, expire least recently used roots until under budget (at most 200 per run). For each:
+   exceed it, expire least recently used roots until under budget (at most 200 per run), skipping
+   roots used within the last day: a mounted tree is always inside that window, so the budget can
+   stay exceeded rather than break a mount. For each:
    delete the root and its refs in one synchronous SQL transaction, then delete the R2 object.
 3. Select up to 1,000 blobs with no refs, `state != 'deleting'`, and `seen_at < now - 24h`. Mark
    them `deleting` synchronously, record an in-memory completion promise per hash, issue one batch
@@ -182,8 +184,10 @@ transaction; only R2 I/O interleaves.
   before (and the condition `last_used_at < cutoff` no longer holds) or after (and recreates the
   root). If the collector's R2 delete of the manifest lands after a re-publish's R2 put, the root
   exists without its object: `GET` returns `404`, the client reinstalls and republishes.
-- **Long-lived mounts.** The daemon refreshes mounted trees every 6 hours, well inside the
-  retention window.
+- **Long-lived mounts.** The daemon refreshes mounted trees every 6 hours. Neither retention
+  (at least one day) nor the budget (which skips roots used within the last day) can expire a
+  tree in between. `specs/mount-retention.spock` proves this, and its bug models show that a
+  plain-LRU budget and a retention shorter than the heartbeat each break a mount.
 
 `specs/ledger-retention.spock` models `/has`, the split upload, publish, time passing, expiry,
 and the split deletion, and proves `live_roots_reference_existing_blobs` and
@@ -259,8 +263,6 @@ the Workers Paid plan; the existing BLAKE3 verification of 4 MiB packs already d
 
 ## Unresolved questions
 
-- Whether 6-hour heartbeats should become an explicit lease endpoint if teams set retention below
-  a day.
 - Whether to expose the dashboard data as JSON for external monitoring.
 
 ## Future possibilities

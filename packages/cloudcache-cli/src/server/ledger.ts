@@ -71,6 +71,13 @@ export type LedgerStats = {
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_RETENTION_DAYS = 30;
+/**
+ * Roots used this recently are never expired, not even over budget: mounting daemons look their
+ * trees up every 6 hours, so a mounted tree is always inside it (specs/mount-retention.spock).
+ * Retention may not be shorter, for the same reason.
+ */
+export const PROTECTION_MS = DAY_MS;
+const MIN_RETENTION_DAYS = PROTECTION_MS / DAY_MS;
 /** R2's batch delete accepts at most 1,000 keys. */
 const R2_DELETE_BATCH = 1000;
 const SWEEP_BATCH = R2_DELETE_BATCH;
@@ -81,8 +88,8 @@ const FALLBACK_HEAD_LIMIT = 200;
 
 export function parsePolicy(env: LedgerEnv): Policy {
   const days = env.RETENTION_DAYS === undefined || env.RETENTION_DAYS === "" ? DEFAULT_RETENTION_DAYS : Number(env.RETENTION_DAYS);
-  if (!Number.isFinite(days) || days < 0) {
-    throw new RangeError(`RETENTION_DAYS must be a non-negative number, got ${JSON.stringify(env.RETENTION_DAYS)}`);
+  if (!Number.isFinite(days) || days < MIN_RETENTION_DAYS) {
+    throw new RangeError(`RETENTION_DAYS must be at least ${MIN_RETENTION_DAYS}, got ${JSON.stringify(env.RETENTION_DAYS)}`);
   }
   let maxStorageBytes: number | null = null;
   if (env.MAX_STORAGE_GB !== undefined && env.MAX_STORAGE_GB !== "") {
@@ -569,7 +576,8 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
         let total = this.referencedBytes();
         const lru = this.ctx.storage.sql
           .exec<{ kind: RootKind; name: string; bytes: number }>(
-            "SELECT kind, name, bytes FROM roots ORDER BY last_used_at ASC LIMIT ?",
+            "SELECT kind, name, bytes FROM roots WHERE last_used_at < ? ORDER BY last_used_at ASC LIMIT ?",
+            now - PROTECTION_MS,
             BUDGET_EXPIRY_BATCH,
           )
           .toArray();

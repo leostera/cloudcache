@@ -43,6 +43,11 @@ describe("cloudcache npm package (create CLI + cloudcache/cloudflare helper)", (
     const domain = "cache.example.com";
     expect(() => cloudcache({ name: "BAD_NAME", entrypoint: "./index.ts", domain })).toThrow(RangeError);
     expect(() => cloudcache({ name: "ok", entrypoint: "./index.ts", domain: "not a domain" })).toThrow(RangeError);
+    // Shorter than a day would expire mounted trees between heartbeats (specs/mount-retention.spock).
+    for (const retentionDays of [0, 0.5, -1, Number.NaN]) {
+      expect(() => cloudcache({ name: "ok", entrypoint: "./index.ts", domain, retentionDays })).toThrow(/at least 1/);
+    }
+    expect(() => cloudcache({ name: "ok", entrypoint: "./index.ts", domain, retentionDays: 1 })).not.toThrow();
   });
 
   test("cloudcache() refuses to deploy publicly or with half-configured Access", () => {

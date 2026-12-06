@@ -199,7 +199,8 @@ ${hostingLines}
     auth: ${JSON.stringify(auth)},${accessLines}
     // Trees and Bazel actions unused for this many days are collected (default 30).
     // retentionDays: 30,
-    // Optional storage budget: least recently used trees are collected first when exceeded.
+    // Optional storage budget: least recently used trees are collected first when exceeded;
+    // trees used within the last day, such as mounted ones, are kept.
     // maxStorageGb: 500,
   }),
 });
