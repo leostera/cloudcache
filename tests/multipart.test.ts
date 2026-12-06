@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { describe, expect, test } from "vitest";
+import { MissingSchema, MultipartStartSchema, readJson } from "./api.js";
 import { startWorker, type RunningWorker } from "./worker.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -78,7 +79,7 @@ describe("multipart uploads", () => {
       const claimed = hex(blake3(new Uint8Array([1, 2, 3])));
       const start = await fetch(`${w.apiUrl}/mp/${claimed}/start`, { method: "POST", headers: auth });
       expect(start.status).toBe(200);
-      const { uploadId } = (await start.json()) as { uploadId: string };
+      const { uploadId } = await readJson(start, MultipartStartSchema);
       const id = encodeURIComponent(uploadId);
 
       const parts = [];
@@ -98,7 +99,7 @@ describe("multipart uploads", () => {
       expect(await (await w.mf.getR2Bucket("BUCKET")).head(`b/${claimed}`)).toBeNull();
       expect(await stagedKeys(w)).toEqual([]);
       const has = await fetch(`${w.apiUrl}/has`, { method: "POST", headers: auth, body: JSON.stringify([claimed]) });
-      expect(((await has.json()) as { missing: string[] }).missing).toEqual([claimed]);
+      expect((await readJson(has, MissingSchema)).missing).toEqual([claimed]);
     });
   });
 

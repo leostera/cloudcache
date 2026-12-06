@@ -4,6 +4,7 @@
 import { blake3 } from "@noble/hashes/blake3.js";
 import { Hono, type Context } from "hono";
 import { renderDashboardPage, uiAsset } from "../ui/page.js";
+import { mapInBatches } from "./batches.js";
 import { AccessKeysUnavailable, accessConfig, verifyAccessJwt } from "./access.js";
 import type { RootKind } from "../stats/stats.js";
 import { type BlobRef, type CloudCacheLedger, type LedgerEnv, blobKey, rootKey, stagingKey } from "./ledger.js";
@@ -12,7 +13,6 @@ import { ProtoDecodeError, actionResultRefs, treeFileRefs, type Digest } from ".
 import type { DurableObjectStubLike, R2BucketLike, R2ObjectLike, R2UploadedPartLike } from "./types.js";
 
 export { CloudCacheLedger } from "./ledger.js";
-export type * from "./types.js";
 
 /** The ledger's RPC surface as seen from the Worker: every method returns a promise. */
 export type LedgerRpc = {
@@ -45,8 +45,9 @@ type AppContext = Context<{ Bindings: CloudCacheEnv }>;
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 const NAME_SAFE = /^[a-zA-Z0-9._-]{1,128}$/;
+/** Output trees of one action fetched at a time. */
+const TREE_FETCH_BATCH = 20;
 
-// ---- auth ---------------------------------------------------------------------------------
 
 async function constantTimeEqual(a: string, b: string): Promise<boolean> {
   const enc = new TextEncoder();
@@ -110,7 +111,6 @@ function ledger(env: CloudCacheEnv): LedgerRpc {
   return env.LEDGER.get(env.LEDGER.idFromName("ledger"));
 }
 
-// ---- app ----------------------------------------------------------------------------------
 
 const app = new Hono<{ Bindings: CloudCacheEnv }>();
 
@@ -250,8 +250,7 @@ async function hashObject(env: CloudCacheEnv, key: string): Promise<string | nul
   const object = await env.BUCKET.get(key);
   if (object === null) return null;
   const hasher = blake3.create();
-  const reader = object.body.getReader();
-  for (let read = await reader.read(); !read.done; read = await reader.read()) hasher.update(read.value);
+  for await (const chunk of object.body) hasher.update(chunk);
   return toHex(hasher.digest());
 }
 
@@ -276,7 +275,7 @@ app.put("/api/m/:name", async (c) => {
   return publishRoot(c, "tree", name, body, refs);
 });
 
-// ---- Bazel HTTP remote cache (RFD0004) ------------------------------------------------------
+// Bazel's HTTP remote cache (RFD0004): content-addressed blobs and action results.
 
 app.get("/bazel/cas/:hash", async (c) => {
   const hash = c.req.param("hash");
@@ -315,10 +314,13 @@ app.put("/bazel/ac/:hash", async (c) => {
   try {
     const { blobs, trees } = actionResultRefs(body);
     digests = [...blobs, ...trees];
-    for (const tree of trees) {
+    const treeBodies = await mapInBatches(trees, TREE_FETCH_BATCH, async (tree) => {
       const object = await c.env.BUCKET.get(blobKey({ ns: "cas", hash: tree.hash }));
-      if (!object) return c.text(`missing output tree ${tree.hash}`, 409);
-      digests.push(...treeFileRefs(new Uint8Array(await object.arrayBuffer())));
+      return { hash: tree.hash, body: object === null ? null : new Uint8Array(await object.arrayBuffer()) };
+    });
+    for (const { hash, body } of treeBodies) {
+      if (body === null) return c.text(`missing output tree ${hash}`, 409);
+      digests.push(...treeFileRefs(body));
     }
   } catch (error) {
     if (error instanceof ProtoDecodeError) return c.text(`invalid ActionResult: ${error.message}`, 400);
@@ -329,7 +331,6 @@ app.put("/bazel/ac/:hash", async (c) => {
   return publishRoot(c, "action", hash, body, refs);
 });
 
-// ---- shared handlers ----------------------------------------------------------------------
 
 /** Serves an R2 object; with `etag`, only that version of it (any other is a miss). */
 async function serveObject(c: AppContext, key: string, cacheControl: string, etag: string | null = null): Promise<Response> {

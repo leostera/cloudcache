@@ -8,9 +8,11 @@
 // Every state change is one synchronous SQL transaction; only R2 I/O interleaves with requests.
 
 import { DurableObject, type SqlStorageValue } from "cloudflare:workers";
+import { chunks, mapInBatches } from "./batches.js";
 import { manifestBlobRefs } from "./manifest.js";
 import type { BlobNamespace, CollectionRun, LedgerStats, Policy, RootKind } from "../stats/stats.js";
 import type { R2BucketLike } from "./types.js";
+import { logError, logInfo, logWarn } from "./log.js";
 
 export type BlobRef = Readonly<{ ns: BlobNamespace; hash: string }>;
 export type PublishResult = { ok: true } | { ok: false; missing: string[] };
@@ -41,10 +43,26 @@ const SWEEP_BATCH = R2_DELETE_BATCH;
 const BUDGET_EXPIRY_BATCH = 200;
 const REINDEX_BLOB_PAGE = 1000;
 const REINDEX_MANIFEST_PAGE = 50;
+/** Manifests fetched at a time while indexing; each may be megabytes. */
+const MANIFEST_FETCH_BATCH = 10;
+/** R2 lookups at a time when adopting blobs during indexing. */
+const HEAD_BATCH = 50;
 const FALLBACK_HEAD_LIMIT = 200;
 
 /** A root lookup: live with the etag its references are bound to (`null`: unbound), or a miss. */
 export type RootLookup = Readonly<{ live: true; etag: string | null } | { live: false }>;
+
+/** A `ns` column: only the ledger writes it, so anything else is a corrupt row. */
+function blobNamespace(value: SqlStorageValue | undefined): BlobNamespace {
+  if (value === "b" || value === "cas") return value;
+  throw new Error(`ledger: unknown blob namespace ${JSON.stringify(value)}`);
+}
+
+/** A `kind` column: only the ledger writes it, so anything else is a corrupt row. */
+function rootKind(value: SqlStorageValue | undefined): RootKind {
+  if (value === "tree" || value === "action") return value;
+  throw new Error(`ledger: unknown root kind ${JSON.stringify(value)}`);
+}
 
 export function parsePolicy(env: LedgerEnv): Policy {
   const days = env.RETENTION_DAYS === undefined || env.RETENTION_DAYS === "" ? DEFAULT_RETENTION_DAYS : Number(env.RETENTION_DAYS);
@@ -157,7 +175,6 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     });
   }
 
-  // ---- time -------------------------------------------------------------------------------
 
   private now(): number {
     return Date.now() + Number(this.meta("clock_offset_ms") ?? "0");
@@ -191,7 +208,6 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     return this.meta("complete") === "1";
   }
 
-  // ---- blobs ------------------------------------------------------------------------------
 
   /** `/has`: returns the hashes that are missing. Live blobs are refreshed. */
   async has(ns: BlobNamespace, hashes: string[]): Promise<string[]> {
@@ -274,11 +290,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     if (hashes.length > FALLBACK_HEAD_LIMIT) {
       throw new Error(`ledger is still indexing the bucket; retry with at most ${FALLBACK_HEAD_LIMIT} unknown blobs`);
     }
-    const heads: (Awaited<ReturnType<R2BucketLike["head"]>>)[] = [];
-    for (let i = 0; i < hashes.length; i += 50) {
-      const chunk = hashes.slice(i, i + 50);
-      heads.push(...(await Promise.all(chunk.map((hash) => this.env.BUCKET.head(blobKey({ ns, hash }))))));
-    }
+    const heads = await mapInBatches(hashes, HEAD_BATCH, (hash) => this.env.BUCKET.head(blobKey({ ns, hash })));
     const now = this.now();
     const missing: string[] = [];
     this.ctx.storage.transactionSync(() => {
@@ -302,7 +314,6 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     return missing;
   }
 
-  // ---- roots ------------------------------------------------------------------------------
 
   /**
    * The commit point of a publish: atomically checks every reference is live, refreshes them, and
@@ -313,10 +324,9 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
    */
   async publish(kind: RootKind, name: string, bytes: number, refs: BlobRef[], etag: string | null): Promise<PublishResult> {
     if (!this.isComplete()) {
-      for (const ns of ["b", "cas"] as const) {
-        const unknown = refs.filter((r) => r.ns === ns && this.blobRow(ns, r.hash) === undefined).map((r) => r.hash);
-        await this.adoptFromR2(ns, unknown);
-      }
+      const unknownIn = (ns: BlobNamespace) =>
+        refs.filter((r) => r.ns === ns && this.blobRow(ns, r.hash) === undefined).map((r) => r.hash);
+      await Promise.all([this.adoptFromR2("b", unknownIn("b")), this.adoptFromR2("cas", unknownIn("cas"))]);
     }
     const now = this.now();
     return this.ctx.storage.transactionSync((): PublishResult => {
@@ -405,7 +415,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     try {
       hashes = manifestBlobRefs(body);
     } catch (error) {
-      console.warn(JSON.stringify({ message: "skipping undecodable manifest while indexing", name, error: String(error) }));
+      logWarn({ message: "skipping undecodable manifest while indexing", name, error: String(error) });
       return;
     }
     // Blobs were indexed first, so unknown refs are blobs missing from R2: such a tree was
@@ -413,13 +423,12 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     const refs = hashes.map((hash) => ({ ns: "b" as const, hash }));
     const unknown = refs.filter((r) => this.blobRow(r.ns, r.hash) === undefined);
     if (unknown.length > 0) {
-      console.warn(JSON.stringify({ message: "pre-existing manifest references missing blobs", name, missing: unknown.length }));
+      logWarn({ message: "pre-existing manifest references missing blobs", name, missing: unknown.length });
       return;
     }
     await this.publish("tree", name, body.byteLength, refs, etag);
   }
 
-  // ---- collection -------------------------------------------------------------------------
 
   async alarm(): Promise<void> {
     let next = this.now() + HOUR_MS;
@@ -432,7 +441,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
         if (run && run.blobsDeleted >= SWEEP_BATCH) next = this.now() + 60_000;
       }
     } catch (error) {
-      console.error(JSON.stringify({ message: "ledger alarm failed", error: String(error) }));
+      logError({ message: "ledger alarm failed", error: String(error) });
       next = this.now() + 60_000;
     }
     await this.ctx.storage.setAlarm(Date.now() + (next - this.now()));
@@ -461,18 +470,17 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
       return false;
     }
     const page = await this.env.BUCKET.list({ prefix: "m/", limit: REINDEX_MANIFEST_PAGE, ...(cursor ? { cursor } : {}) });
-    for (const object of page.objects) {
-      const name = object.key.slice(2);
-      if (this.rootExists("tree", name)) continue;
+    const unindexed = page.objects.filter((object) => !this.rootExists("tree", object.key.slice(2)));
+    await mapInBatches(unindexed, MANIFEST_FETCH_BATCH, async (object) => {
       const body = await this.env.BUCKET.get(object.key);
-      if (body) await this.indexManifest(name, new Uint8Array(await body.arrayBuffer()), body.etag ?? null);
-    }
+      if (body) await this.indexManifest(object.key.slice(2), new Uint8Array(await body.arrayBuffer()), body.etag ?? null);
+    });
     if (page.truncated) {
       this.advanceReindex("m", page.cursor);
       return false;
     }
     this.setMeta("complete", "1");
-    console.log(JSON.stringify({ message: "ledger indexing complete" }));
+    logInfo({ message: "ledger indexing complete" });
     return true;
   }
 
@@ -485,6 +493,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
   /** Finishes indexing now instead of waiting for alarms (operators and tests). */
   async ensureIndexed(): Promise<void> {
     for (let step = 0; step < 10_000 && !this.isComplete(); step++) {
+      // semguard: -typescript/no-await-in-loop -- each step continues from the cursor the last one saved.
       await this.reindexStep();
     }
   }
@@ -503,9 +512,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     const expired = this.expireRoots(startedAt);
     // Root objects are deleted after their ledger rows: a lookup in between is already a miss.
     const expiredKeys = expired.map((r) => rootKey(r.kind, r.name));
-    for (let i = 0; i < expiredKeys.length; i += R2_DELETE_BATCH) {
-      await this.env.BUCKET.delete(expiredKeys.slice(i, i + R2_DELETE_BATCH));
-    }
+    await mapInBatches(chunks(expiredKeys, R2_DELETE_BATCH), 4, (keys) => this.env.BUCKET.delete(keys));
     const freedByRoots = expired.reduce((sum, r) => sum + r.bytes, 0);
     const swept = await this.sweepBlobs(startedAt);
     await this.sweepStaging(startedAt);
@@ -527,7 +534,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     );
     this.ctx.storage.sql.exec("DELETE FROM gc_runs WHERE started_at < ?", startedAt - 30 * DAY_MS);
     this.ctx.storage.sql.exec("DELETE FROM daily WHERE day < ?", dayOf(startedAt - 90 * DAY_MS));
-    console.log(JSON.stringify({ message: "collection finished", ...run }));
+    logInfo({ message: "collection finished", ...run });
     return run;
   }
 
@@ -595,21 +602,23 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     return Number(row.bytes);
   }
 
-  /**
-   * Deletes up to one batch of blobs that no root references and that are not fresh. Each blob is
-   * marked `deleting` synchronously first, so `/has` reports it missing and re-uploads wait.
-   */
   /** Deletes staged uploads a crashed request left behind, once they are older than the grace window. */
   private async sweepStaging(now: number): Promise<void> {
     let cursor: string | undefined;
     do {
+      // semguard: -typescript/no-await-in-loop -- listing pages follows the cursor the last page returned.
       const page = await this.env.BUCKET.list({ prefix: STAGING_PREFIX, limit: R2_DELETE_BATCH, ...(cursor ? { cursor } : {}) });
       const stale = page.objects.filter((o) => o.uploaded.getTime() < now - this.policy.graceMs).map((o) => o.key);
+      // semguard: -typescript/no-await-in-loop -- one page's deletes before the next page is listed.
       if (stale.length > 0) await this.env.BUCKET.delete(stale);
       cursor = page.truncated ? page.cursor : undefined;
     } while (cursor);
   }
 
+  /**
+   * Deletes up to one batch of blobs that no root references and that are not fresh. Each blob is
+   * marked `deleting` synchronously first, so `/has` reports it missing and re-uploads wait.
+   */
   private async sweepBlobs(now: number): Promise<{ count: number; bytes: number }> {
     const doomed = this.ctx.storage.transactionSync(() => {
       const rows = this.ctx.storage.sql
@@ -649,7 +658,6 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     return { count: doomed.length, bytes: doomed.reduce((sum, r) => sum + Number(r.bytes), 0) };
   }
 
-  // ---- stats ------------------------------------------------------------------------------
 
   async stats(): Promise<LedgerStats> {
     const now = this.now();
@@ -660,7 +668,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     const blobs = sql
       .exec<Row>("SELECT ns, COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM blobs WHERE state = 'live' GROUP BY ns")
       .toArray()
-      .map((r) => ({ ns: r["ns"] as BlobNamespace, count: num(r["count"]), bytes: num(r["bytes"]) }));
+      .map((r) => ({ ns: blobNamespace(r["ns"]), count: num(r["count"]), bytes: num(r["bytes"]) }));
     const unreferencedRow = sql
       .exec<Row>(
         `SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM blobs b
@@ -672,7 +680,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
         "SELECT kind, COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes, COALESCE(SUM(hits), 0) AS hits FROM roots GROUP BY kind",
       )
       .toArray()
-      .map((r) => ({ kind: r["kind"] as RootKind, count: num(r["count"]), bytes: num(r["bytes"]), hits: num(r["hits"]) }));
+      .map((r) => ({ kind: rootKind(r["kind"]), count: num(r["count"]), bytes: num(r["bytes"]), hits: num(r["hits"]) }));
 
     const toolBytes = new Map(
       sql

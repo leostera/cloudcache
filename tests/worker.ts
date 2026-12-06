@@ -3,7 +3,17 @@
 import { join, resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { build } from "esbuild";
-import { Log, LogLevel, Miniflare } from "miniflare";
+import {
+  Log,
+  LogLevel,
+  Miniflare,
+  Response as MiniflareResponse,
+  type Request as MiniflareRequest,
+  type WorkerOptions as MiniflareWorkerOptions,
+} from "miniflare";
+
+/** A binding as Miniflare's worker config takes it. */
+type Binding = NonNullable<MiniflareWorkerOptions["config"]["env"]>[string];
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -37,8 +47,8 @@ export async function startWorker(workDir: string, opts: WorkerOptions): Promise
   });
   const contents = await readFile(outFile, "utf8");
   const name = "cloudcache-test";
-  const text = (value: string) => ({ type: "text", value });
-  const env: Record<string, unknown> = {
+  const text = (value: string): Binding => ({ type: "text", value });
+  const env: Record<string, Binding> = {
     BUCKET: { type: "r2" },
     LEDGER: { type: "durable-object", worker: name, exportName: "CloudCacheLedger" },
   };
@@ -67,7 +77,7 @@ export async function startWorker(workDir: string, opts: WorkerOptions): Promise
           manifest: { mainModule: "index.mjs", modules: { "index.mjs": { type: "esm", contents } } },
           compatibilityDate: "2026-10-13",
           exports: { CloudCacheLedger: { type: "durable-object", storage: "sqlite" } },
-          env: env as never,
+          env,
         },
         ...(opts.access === undefined ? {} : { dev: { outboundService: { type: "fetcher", handler: accessCerts(opts.access) } } }),
       },
@@ -79,8 +89,8 @@ export async function startWorker(workDir: string, opts: WorkerOptions): Promise
 
 /** Answers the Worker's outbound fetches with the Access team's certs, and 404 for anything else. */
 function accessCerts(access: { teamDomain: string; jwks: object }) {
-  return (request: Request) =>
+  return (request: MiniflareRequest): MiniflareResponse =>
     request.url === `https://${access.teamDomain}/cdn-cgi/access/certs`
-      ? Response.json(access.jwks)
-      : new Response("unexpected outbound fetch", { status: 404 });
+      ? MiniflareResponse.json(access.jwks)
+      : new MiniflareResponse("unexpected outbound fetch", { status: 404 });
 }

@@ -11,14 +11,16 @@
     "specs:check": "spock test specs --no-cache",
     "specs:prove": "sh specs/prove.sh",
     "test:conformance": "vitest run",
+    "test:typecheck": "tsc -p tsconfig.json",
     "test:loom": "RUSTFLAGS='--cfg loom' cargo test -p cloudcache-core --lib",
     "worker:build": "bun run --cwd packages/cloudcache-cli worker:build",
     "site:build": "bun run --cwd sites/cloudcache.leostera.dev build",
-    "check": "bun run pkg:build && bun run specs:check && bun run specs:prove && bun run worker:build && bun run site:build && bun run test:loom && bun run test:conformance",
+    "check": "bun run pkg:build && bun run test:typecheck && bun run specs:check && bun run specs:prove && bun run worker:build && bun run site:build && bun run test:loom && bun run test:conformance",
     "dev:dashboard": "bun run --cwd packages/cloudcache-cli build && node tests/dev-dashboard.ts"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "rc",
+    "@cloudflare/workers-types": "^5.20261203.1",
     "@noble/hashes": "^1.8.0",
     "@types/node": "^25.6.0",
     "cf": "^1.0.0-rc.7",
@@ -29,6 +31,7 @@
     "typescript": "^5.9.3",
     "vite": "^8.4.1",
     "vitest": "^4.1.7",
-    "vitest-spock": "^0.13.0"
+    "vitest-spock": "^0.13.0",
+    "zod": "^4.6.7"
   }
 }

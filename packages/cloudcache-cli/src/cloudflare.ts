@@ -21,6 +21,11 @@ type Entrypoint = NonNullable<WorkerConfig["entrypoint"]>;
  */
 export type CloudCacheAuth = "token" | "access";
 
+/** An auth mode named on the command line, or null when it is not one. */
+export function parseAuth(value: string | undefined): CloudCacheAuth | null {
+  return value === "token" || value === "access" ? value : null;
+}
+
 export type CloudCacheOptions<E extends Entrypoint = Entrypoint> = Readonly<{
   /**
    * The Worker's name. Also defaults the R2 bucket to `<name>-blobs` unless `bucket` is set.

@@ -15,7 +15,9 @@ import type { Miniflare } from "miniflare";
 import { describe, expect, test } from "vitest";
 import { createTrace } from "vitest-spock";
 import { findSpockBinary } from "vitest-spock/node";
+import { z } from "zod";
 import { accessIssuer } from "./access-issuer.js";
+import { first, lookup } from "./api.js";
 import { startWorker } from "./worker.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -97,25 +99,24 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       const hashToId = new Map<string, number>();
       for (const h of packHashes) {
         const text = await readFile(blobPath(storeDir, h), "utf8");
-        const m = text.match(/export const pkg = (\d+);/);
-        expect(m).not.toBeNull();
-        const id = Number(m![1]);
+        const id = Number(text.match(/export const pkg = (\d+);/)?.[1]);
+        expect(Number.isInteger(id), text).toBe(true);
         idToHash.set(id, h);
         hashToId.set(h, id);
       }
 
       const trace = createTrace({
-        r2: [] as number[],
+        r2: new Array<number>(),
         manifest_published: false,
         mounted: false,
-        local_cache: [] as number[],
-        read_done: [] as number[],
+        local_cache: new Array<number>(),
+        read_done: new Array<number>(),
         read_failed: false,
       });
 
       const uploaded: number[] = [];
       for (let id = 1; id <= 4; id++) {
-        const h = idToHash.get(id)!;
+        const h = lookup(idToHash, id);
         const body = await readFile(blobPath(storeDir, h));
         const put = await fetch(`${apiUrl}/b/${h}`, { method: "PUT", headers: authHeaders(), body });
         expect(put.status).toBe(200);
@@ -186,18 +187,14 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       );
       expect(run.status, run.stderr).toBe(0);
 
-      const obs = JSON.parse(run.stdout.trim()) as {
-        onMount: string[];
-        c1: string;
-        after1: string[];
-        c2: string;
-        after2: string[];
-      };
+      const obs = z
+        .object({ onMount: z.array(z.string()), c1: z.string(), after1: z.array(z.string()), c2: z.string(), after2: z.array(z.string()) })
+        .parse(JSON.parse(run.stdout.trim()));
       expect(obs.onMount).toEqual([]);
       expect(obs.c1).toBe("export const pkg = 1;\n");
       expect(obs.c2).toBe("export const pkg = 2;\n");
 
-      const toIds = (hs: string[]) => hs.map((h) => hashToId.get(h)!).sort((a, b) => a - b);
+      const toIds = (hs: string[]) => hs.map((h) => lookup(hashToId, h)).sort((a, b) => a - b);
       expect(toIds(obs.after1)).toEqual([1]);
       expect(toIds(obs.after2)).toEqual([1, 2]);
 
@@ -225,7 +222,7 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
     const ingest = await runCloudCache(["ingest", srcDir, "--store", storeDir, "--manifest", manifestPath]);
     expect(ingest.status, ingest.stderr).toBe(0);
 
-    const [hash] = await listBlobHashes(storeDir);
+    const hash = first(await listBlobHashes(storeDir), "a blob");
     const validBytes = await readFile(blobPath(storeDir, hash));
     expect(bytesToHex(blake3(validBytes))).toBe(hash);
 
@@ -234,7 +231,9 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       res.end("CORRUPTED-WIRE-BYTES!");
     });
     await new Promise<void>((r) => corruptServer.listen(0, "127.0.0.1", () => r()));
-    const corruptPort = (corruptServer.address() as { port: number }).port;
+    const address = corruptServer.address();
+    if (address === null || typeof address === "string") throw new Error("the corrupting server has no TCP port");
+    const corruptPort = address.port;
     const corruptUrl = `http://127.0.0.1:${corruptPort}`;
 
     try {
@@ -327,7 +326,7 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       const storeDir = join(dir, "store");
       const manifestPath = join(dir, "cow.ccfs");
       expect((await runCloudCache(["ingest", srcDir, "--store", storeDir, "--manifest", manifestPath])).status).toBe(0);
-      const [hash] = await listBlobHashes(storeDir);
+      const hash = first(await listBlobHashes(storeDir), "a blob");
       const put = await fetch(`${apiUrl}/b/${hash}`, {
         method: "PUT",
         headers: authHeaders(),
@@ -387,12 +386,9 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
         { CLOUDCACHE_TOKEN: TEST_TOKEN },
       );
       expect(run1.status, run1.stderr).toBe(0);
-      const obs1 = JSON.parse(run1.stdout.trim()) as {
-        r1: number;
-        sharedAfterWrite: number;
-        sharedExistsAfterEvict: boolean;
-        r2: number;
-      };
+      const obs1 = z
+        .object({ r1: z.number(), sharedAfterWrite: z.number(), sharedExistsAfterEvict: z.boolean(), r2: z.number() })
+        .parse(JSON.parse(run1.stdout.trim()));
       expect(obs1).toEqual({ r1: 1, sharedAfterWrite: 1, sharedExistsAfterEvict: false, r2: 2 });
 
       trace.step("w1_read", { w1_last_read: obs1.r1 });
@@ -459,7 +455,7 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       const hashToId = new Map<string, number>();
       for (const h of hashes) {
         const bytes = await readFile(blobPath(storeDir, h));
-        const id = bytes[0] - 48;
+        const id = Number(bytes.subarray(0, 1).toString());
         hashToId.set(h, id);
         const put = await fetch(`${apiUrl}/b/${h}`, { method: "PUT", headers: authHeaders(), body: bytes });
         expect(put.status).toBe(200);
@@ -519,15 +515,10 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
         { CLOUDCACHE_TOKEN: TEST_TOKEN },
       );
       expect(run.status, run.stderr).toBe(0);
-      const obs = JSON.parse(run.stdout.trim()) as {
-        v1: number;
-        s1: string[];
-        v2: number;
-        s2: string[];
-        v3: number;
-        s3: string[];
-      };
-      const toIds = (hs: string[]) => hs.map((h) => hashToId.get(h)!).sort((a, b) => a - b);
+      const obs = z
+        .object({ v1: z.number(), s1: z.array(z.string()), v2: z.number(), s2: z.array(z.string()), v3: z.number(), s3: z.array(z.string()) })
+        .parse(JSON.parse(run.stdout.trim()));
+      const toIds = (hs: string[]) => hs.map((h) => lookup(hashToId, h)).sort((a, b) => a - b);
       expect(obs.v1).toBe(1);
       expect(obs.v2).toBe(2);
       expect(obs.v3).toBe(3);
@@ -537,9 +528,9 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
 
       const trace = createTrace({
         r2: [1, 2, 3],
-        local: [] as number[],
+        local: new Array<number>(),
         local_count: 0,
-        pinned: [] as number[],
+        pinned: new Array<number>(),
         reads_remaining: 4,
         durable_expected: [1, 2, 3],
         read_corrupted: false,
@@ -648,7 +639,7 @@ traceDescribe("cloudcache runtime conformance (vitest-spock + Miniflare R2 + NFS
       const ingest = await runCloudCache(["ingest", srcDir, "--store", storeDir, "--manifest", manifestPath]);
       expect(ingest.status, ingest.stderr).toBe(0);
 
-      const [packHash] = await listBlobHashes(storeDir);
+      const packHash = first(await listBlobHashes(storeDir), "a pack");
       const wireBytes = await readFile(blobPath(storeDir, packHash));
       // 520 KB of repetitive JS compresses to < 1 KB with zstd!
       expect(wireBytes.length).toBeLessThan(jsSource.length / 20);

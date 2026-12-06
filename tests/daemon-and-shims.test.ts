@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
+import { DaemonStatusSchema, StatsSchema, first, readJson } from "./api.js";
 import { startWorker } from "./worker.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -117,8 +118,7 @@ echo 'export const greeting = "hello from cloudcache";' > node_modules/demo-pkg/
       // While Repo B stays mounted, the daemon keeps looking its tree up, so retention keeps it.
       const hitsOf = async () => {
         const res = await fetch(`${apiUrl}/stats`, { headers: { authorization: `Bearer ${TEST_TOKEN}` } });
-        const stats = (await res.json()) as { trees: { hits: number }[] };
-        return stats.trees[0]?.hits ?? 0;
+        return (await readJson(res, StatsSchema)).trees[0]?.hits ?? 0;
       };
       const hitsAfterMount = await hitsOf();
       await expect.poll(hitsOf, { timeout: 15_000, interval: 200 }).toBeGreaterThan(hitsAfterMount);
@@ -126,21 +126,19 @@ echo 'export const greeting = "hello from cloudcache";' > node_modules/demo-pkg/
       // Daemon status reports active mount + shared cache stats.
       const statusRes = await runBin(CLOUDCACHE_BIN, ["status", "--json"], { env: baseEnv });
       expect(statusRes.status, statusRes.stderr).toBe(0);
-      const status = JSON.parse(statusRes.stdout) as {
-        mounts: Array<{ mountpoint: string; unique_files_read: number }>;
-        stats: { remote_fetches: number };
-      };
+      const status = DaemonStatusSchema.parse(JSON.parse(statusRes.stdout));
       expect(status.mounts).toHaveLength(1);
-      expect(status.mounts[0].mountpoint).toContain("repo-b/node_modules");
-      expect(status.mounts[0].unique_files_read).toBeGreaterThanOrEqual(1);
+      const mount = first(status.mounts, "a mount");
+      expect(mount.mountpoint).toContain("repo-b/node_modules");
+      expect(mount.unique_files_read).toBeGreaterThanOrEqual(1);
       expect(status.stats.remote_fetches).toBeGreaterThanOrEqual(1);
 
       // The tree is republished under the same name with other contents (a racing publisher won).
       // A new mount serves the remote's current version, never a manifest cached on this machine.
-      const treeName = ((await (await fetch(`${apiUrl}/stats`, { headers: { authorization: `Bearer ${TEST_TOKEN}` } })).json()) as {
-        trees: { name: string }[];
-      }).trees[0]?.name;
-      expect(treeName).toBeDefined();
+      const treeName = first(
+        (await readJson(await fetch(`${apiUrl}/stats`, { headers: { authorization: `Bearer ${TEST_TOKEN}` } }), StatsSchema)).trees,
+        "a published tree",
+      ).name;
       const republished = join(dir, "republished");
       await mkdir(join(republished, "demo-pkg"), { recursive: true });
       await writeFile(join(republished, "demo-pkg/index.js"), 'export const greeting = "republished";\n');
@@ -148,7 +146,7 @@ echo 'export const greeting = "hello from cloudcache";' > node_modules/demo-pkg/
       expect(ingest.status, ingest.stderr).toBe(0);
       const pushed = await runBin(
         CLOUDCACHE_BIN,
-        ["push", "--manifest", join(dir, "republished.ccfs"), "--store", join(dir, "republished-store"), "--remote", apiUrl, "--name", String(treeName)],
+        ["push", "--manifest", join(dir, "republished.ccfs"), "--store", join(dir, "republished-store"), "--remote", apiUrl, "--name", treeName],
         { env: { ...baseEnv, CLOUDCACHE_TOKEN: TEST_TOKEN } },
       );
       expect(pushed.status, pushed.stderr).toBe(0);

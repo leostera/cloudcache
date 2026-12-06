@@ -7,6 +7,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { CollectionRunSchema, StatsSchema, readJson } from "./api.js";
 import { startWorker, type RunningWorker } from "./worker.js";
 
 const TOKEN = "cc_bazel_test_token";
@@ -16,7 +17,7 @@ const hasBazel = spawnSync("bazel", ["--version"]).status === 0;
 
 const sha256 = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
 
-// ---- a tiny protobuf encoder for hand-built ActionResults ----------------------------------
+// Hand-built ActionResults need a protobuf encoder; this is the smallest that will do.
 
 function varint(n: number): number[] {
   const out: number[] = [];
@@ -118,9 +119,7 @@ genrule(name = "combo", srcs = [":gen"], outs = ["b.txt"], cmd = "cat $(location
       const warm = await build("warm", [`--remote_cache=http://bazel:${TOKEN}@127.0.0.1:${port}/bazel`]);
       expect(warm).toMatch(/2 remote cache hit/);
 
-      const before = (await (await fetch(`${w.apiUrl}/stats`, { headers: auth })).json()) as {
-        tools: { tool: string; roots: number; hits7d: number }[];
-      };
+      const before = await readJson(await fetch(`${w.apiUrl}/stats`, { headers: auth }), StatsSchema);
       // Two hits from this build, one from the hand-built action result above (same instance).
       expect(before.tools.find((t) => t.tool === "bazel")).toMatchObject({ hits7d: 3 });
 
@@ -131,9 +130,10 @@ genrule(name = "combo", srcs = [":gen"], outs = ["b.txt"], cmd = "cat $(location
         body: JSON.stringify({ advanceMs: 31 * DAY }),
       });
       expect(clock.status).toBe(200);
-      const run = (await (
-        await fetch(`${w.apiUrl}/admin/collect`, { method: "POST", headers: { ...auth, "x-cloudcache-request": "1" } })
-      ).json()) as { rootsExpired: number; blobsDeleted: number };
+      const run = await readJson(
+        await fetch(`${w.apiUrl}/admin/collect`, { method: "POST", headers: { ...auth, "x-cloudcache-request": "1" } }),
+        CollectionRunSchema,
+      );
       expect(run.rootsExpired).toBeGreaterThanOrEqual(2);
       expect(run.blobsDeleted).toBeGreaterThanOrEqual(2);
 

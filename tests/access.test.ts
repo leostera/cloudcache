@@ -54,9 +54,10 @@ describe("Cloudflare Access mode", () => {
     expect((await withToken(issuer.token({ exp: now - 3600 }))).status).toBe(401);
     expect((await withToken(issuer.token({ nbf: now + 3600 }))).status).toBe(401);
     expect((await withToken(issuer.token({}, { alg: "none" }))).status).toBe(401);
-    const [head, body] = issuer.token().split(".");
-    const tampered = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body!, "base64url").toString()), email: "root@example.com" })).toString("base64url");
-    expect((await withToken(`${head}.${tampered}.${issuer.token().split(".")[2]}`)).status).toBe(401);
+    const [head = "", body = "", signature = ""] = issuer.token().split(".");
+    const claims: unknown = JSON.parse(Buffer.from(body, "base64url").toString());
+    const tampered = Buffer.from(JSON.stringify({ ...Object(claims), email: "root@example.com" })).toString("base64url");
+    expect((await withToken(`${head}.${tampered}.${signature}`)).status).toBe(401);
   });
 
   test("fails closed when Access mode is missing its settings", async () => {

@@ -3,7 +3,7 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
-import type { CloudCacheAuth } from "./cloudflare.js";
+import { type CloudCacheAuth, parseAuth } from "./cloudflare.js";
 import { AUD_TAG, TEAM_DOMAIN } from "./server/access.js";
 
 /** Tooling versions this release is tested with. */
@@ -311,8 +311,15 @@ export function main(argv: readonly string[], userAgent = process.env["npm_confi
     else if (arg.startsWith("--name=")) name = arg.slice("--name=".length);
     else if (arg === "--domain") domain = rest[++i];
     else if (arg.startsWith("--domain=")) domain = arg.slice("--domain=".length);
-    else if (arg === "--auth") auth = rest[++i] as CloudCacheAuth;
-    else if (arg.startsWith("--auth=")) auth = arg.slice("--auth=".length) as CloudCacheAuth;
+    else if (arg === "--auth" || arg.startsWith("--auth=")) {
+      const value = arg === "--auth" ? rest[++i] : arg.slice("--auth=".length);
+      const parsed = parseAuth(value);
+      if (parsed === null) {
+        console.error(`cloudcache: --auth must be "token" or "access", got ${JSON.stringify(value ?? "")}.\n\n${USAGE}`);
+        return 2;
+      }
+      auth = parsed;
+    }
     else if (arg === "--workers-dev") workersDev = true;
     else if (arg === "--access-team") teamDomain = rest[++i];
     else if (arg.startsWith("--access-team=")) teamDomain = arg.slice("--access-team=".length);

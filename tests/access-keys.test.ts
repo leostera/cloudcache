@@ -53,6 +53,16 @@ describe("Access key fetching", () => {
     expect(certs.calls()).toBe(2);
   });
 
+  test("a token whose segments are JSON but not objects is refused, not a crash", async () => {
+    const issuer = accessIssuer("garbage.cloudflareaccess.com");
+    const certs = certsServer(issuer.jwks);
+    const config = { teamDomain: issuer.teamDomain, aud: issuer.aud };
+    const b64 = (v: string) => Buffer.from(v).toString("base64url");
+    for (const segment of ["null", "42", "[]", '"x"']) {
+      expect(await verifyAccessJwt(`${b64(segment)}.${b64(segment)}.AAAA`, config, certs.fetchFn)).toBeNull();
+    }
+  });
+
   test("no keys at all is AccessKeysUnavailable, not an unauthorized token", async () => {
     const issuer = accessIssuer("down.cloudflareaccess.com");
     const certs = certsServer(issuer.jwks);

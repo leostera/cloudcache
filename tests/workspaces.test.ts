@@ -1,4 +1,4 @@
-// Workspace installs (RFD0005, issue #2), with the real package managers: a cache hit must restore
+// Workspace installs (RFD0005), with the real package managers: a cache hit must restore
 // what a native install writes inside workspace members, not just the root `node_modules`. Each
 // case installs in one clean checkout (a miss that publishes), then in a second clean checkout
 // (a hit), and runs real commands from inside a member there.
@@ -150,12 +150,12 @@ for (const c of CASES) {
           await writeTree(seed, c.files);
           const locked = await run(real, c.lock, { cwd: seed });
           expect(locked.status, locked.stderr).toBe(0);
-          const checkouts = [join(box.dir, "repo-a"), join(box.dir, "repo-b")];
-          for (const repo of checkouts) {
+          const repoA = join(box.dir, "repo-a");
+          const repoB = join(box.dir, "repo-b");
+          for (const repo of [repoA, repoB]) {
             await writeTree(repo, c.files);
             await copyFile(join(seed, c.lockfile), join(repo, c.lockfile));
           }
-          const [repoA, repoB] = checkouts as [string, string];
           const install = (cwd: string) => run(join(box.shims, c.tool), c.install, { cwd, env: box.env });
 
           const a = await install(repoA);

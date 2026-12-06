@@ -44,3 +44,37 @@ export type LedgerStats = {
   }[];
   runs: CollectionRun[];
 };
+
+const isNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** A collection run as the API returns it, or null when the value is not one. */
+export function parseCollectionRun(value: unknown): CollectionRun | null {
+  if (typeof value !== "object" || value === null) return null;
+  if (!("startedAt" in value && "finishedAt" in value && "rootsExpired" in value && "blobsDeleted" in value && "bytesFreed" in value)) {
+    return null;
+  }
+  const { startedAt, finishedAt, rootsExpired, blobsDeleted, bytesFreed } = value;
+  if (isNumber(startedAt) && isNumber(finishedAt) && isNumber(rootsExpired) && isNumber(blobsDeleted) && isNumber(bytesFreed)) {
+    return { startedAt, finishedAt, rootsExpired, blobsDeleted, bytesFreed };
+  }
+  return null;
+}
+
+/**
+ * Whether a value from `/api/stats` (or embedded in the page) has the shape of LedgerStats. The
+ * server is the same deployment, so this checks the structure the UI depends on, not every field.
+ */
+export function isLedgerStats(value: unknown): value is LedgerStats {
+  if (typeof value !== "object" || value === null) return false;
+  if (!("now" in value && "complete" in value && "policy" in value && "blobs" in value && "roots" in value)) return false;
+  if (!("tools" in value && "trees" in value && "runs" in value && "unreferenced" in value)) return false;
+  return (
+    isNumber(value.now) &&
+    typeof value.complete === "boolean" &&
+    typeof value.policy === "object" &&
+    value.policy !== null &&
+    typeof value.unreferenced === "object" &&
+    value.unreferenced !== null &&
+    [value.blobs, value.roots, value.tools, value.trees, value.runs].every(Array.isArray)
+  );
+}

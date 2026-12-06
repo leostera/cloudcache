@@ -68,9 +68,9 @@ describe.skipIf(realUv === "")("uv recipe", () => {
 
         const py = await run(join(repoB, ".venv/bin/python"), ["-c", "import six, sys; print(six.__version__, sys.prefix)"]);
         expect(py.status, py.stderr).toBe(0);
-        const [version, prefix] = py.stdout.trim().split(" ");
+        const [version, prefix = ""] = py.stdout.trim().split(" ");
         expect(version).toBe("1.17.0");
-        expect(await realpath(prefix!)).toBe(await realpath(join(repoB, ".venv")));
+        expect(await realpath(prefix)).toBe(await realpath(join(repoB, ".venv")));
 
         const syncs = (await readFile(log, "utf8")).split("\n").filter((l) => / sync( |$)/.test(l));
         expect(syncs).toHaveLength(1);

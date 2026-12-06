@@ -9,6 +9,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { CollectionRunSchema, MissingSchema, StatsSchema, first, readJson, type Stats } from "./api.js";
 import { startWorker, type RunningWorker, type WorkerOptions } from "./worker.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -16,13 +17,6 @@ const BIN = resolve(ROOT, "target/release/cloudcache");
 const TOKEN = "cc_ledger_test_token";
 const DAY = 24 * 60 * 60 * 1000;
 const auth = { authorization: `Bearer ${TOKEN}` };
-
-type Stats = {
-  complete: boolean;
-  trees: { name: string; tool: string; blobs: number; hits: number; exclusiveBytes: number }[];
-  tools: { tool: string; roots: number; hits7d: number; misses7d: number }[];
-  unreferenced: { count: number };
-};
 
 function run(args: string[], env: Record<string, string> = {}): Promise<{ status: number; stdout: string; stderr: string }> {
   return new Promise((done, fail) => {
@@ -71,13 +65,13 @@ async function push(w: RunningWorker, tree: { store: string; manifest: string },
 async function stats(w: RunningWorker): Promise<Stats> {
   const res = await fetch(`${w.apiUrl}/stats`, { headers: auth });
   expect(res.status).toBe(200);
-  return (await res.json()) as Stats;
+  return readJson(res, StatsSchema);
 }
 
 async function collect(w: RunningWorker) {
   const res = await fetch(`${w.apiUrl}/admin/collect`, { method: "POST", headers: { ...auth, "x-cloudcache-request": "1" } });
   expect(res.status, await res.clone().text()).toBe(200);
-  return (await res.json()) as { rootsExpired: number; blobsDeleted: number; bytesFreed: number };
+  return readJson(res, CollectionRunSchema);
 }
 
 async function advance(w: RunningWorker, ms: number) {
@@ -111,14 +105,14 @@ describe("usage ledger", () => {
   test("publish is rejected while a referenced blob is missing, and the tree stays a miss", async () => {
     const { dir, w } = await setup();
     const tree = await makeTree(dir, "t", { left: "export const left = 1;\n", right: "export const right = 2;\n" });
-    const [first] = [...tree.blobs];
-    const body = await readFile(join(tree.store, first!.slice(0, 2), first!.slice(2, 4), first!));
-    expect(await status(`${w.apiUrl}/b/${first}`, { method: "PUT", body })).toBe(200);
+    const uploaded = first(tree.blobs, "a blob");
+    const body = await readFile(join(tree.store, uploaded.slice(0, 2), uploaded.slice(2, 4), uploaded));
+    expect(await status(`${w.apiUrl}/b/${uploaded}`, { method: "PUT", body })).toBe(200);
 
     const publish = await fetch(`${w.apiUrl}/m/pnpm-partial`, { method: "PUT", headers: auth, body: await readFile(tree.manifest) });
     expect(publish.status).toBe(409);
-    const { missing } = (await publish.json()) as { missing: string[] };
-    expect(missing).toEqual([...tree.blobs].filter((h) => h !== first));
+    const { missing } = await readJson(publish, MissingSchema);
+    expect(missing).toEqual([...tree.blobs].filter((h) => h !== uploaded));
     // The ledger never committed the tree, and the rejected object does not linger in R2.
     expect(await status(`${w.apiUrl}/m/pnpm-partial`, { method: "HEAD" })).toBe(404);
     expect(await (await w.mf.getR2Bucket("BUCKET")).head("m/pnpm-partial")).toBeNull();
@@ -164,7 +158,7 @@ describe("usage ledger", () => {
 
     // /has now reports A's exclusive blob missing, so pushing A again re-uploads it.
     const has = await fetch(`${w.apiUrl}/has`, { method: "POST", headers: auth, body: JSON.stringify(aOnly) });
-    expect(((await has.json()) as { missing: string[] }).missing).toEqual(aOnly);
+    expect((await readJson(has, MissingSchema)).missing).toEqual(aOnly);
     await push(w, a, "pnpm-tree-a");
     expect(await status(`${w.apiUrl}/m/pnpm-tree-a`, { method: "HEAD" })).toBe(200);
     expect(await status(`${w.apiUrl}/b/${aOnly[0]}`, { method: "HEAD" })).toBe(200);
@@ -173,8 +167,8 @@ describe("usage ledger", () => {
   test("unreferenced blobs survive the grace window, then are collected", async () => {
     const { dir, w } = await setup();
     const tree = await makeTree(dir, "g", { lonely: "export const lonely = true;\n" });
-    const [hash] = [...tree.blobs];
-    const body = await readFile(join(tree.store, hash!.slice(0, 2), hash!.slice(2, 4), hash!));
+    const hash = first(tree.blobs, "a blob");
+    const body = await readFile(join(tree.store, hash.slice(0, 2), hash.slice(2, 4), hash));
     expect(await status(`${w.apiUrl}/b/${hash}`, { method: "PUT", body })).toBe(200);
 
     expect((await collect(w)).blobsDeleted).toBe(0);

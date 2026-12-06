@@ -7,7 +7,7 @@ import { Meter, MeterIndicator, MeterLabel, MeterTrack, MeterValue } from "@ui-s
 import { SegmentedControl, SegmentedControlIndicator, SegmentedControlItem } from "@ui-sdk/react/segmented-control";
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
 import { useMemo, useState, type ReactNode } from "react";
-import type { LedgerStats } from "../stats/stats.js";
+import { type LedgerStats, isLedgerStats, parseCollectionRun } from "../stats/stats.js";
 import { formatBytes, formatPercent, formatRelative } from "./format.js";
 
 /** A collection deletes at most a few thousand objects; past this it is reported as failed. */
@@ -34,14 +34,18 @@ export function Dashboard(props: DashboardProps): ReactNode {
         setStatus(`Collection failed: ${response.status} ${await response.text()}`);
         return;
       }
-      const run = (await response.json()) as { bytesFreed: number; rootsExpired: number; blobsDeleted: number } | null;
+      const body: unknown = await response.json();
+      const run = parseCollectionRun(body);
       setStatus(
-        run === null
+        body === null
           ? "Still indexing existing objects."
+          : run === null
+          ? "Collection finished, but its report could not be read."
           : `Freed ${formatBytes(run.bytesFreed)}: ${run.rootsExpired} roots expired, ${run.blobsDeleted} blobs deleted.`,
       );
       const refreshed = await fetch("/api/stats", { signal: AbortSignal.timeout(STATS_TIMEOUT_MS) });
-      if (refreshed.ok) setStats((await refreshed.json()) as LedgerStats);
+      const next: unknown = refreshed.ok ? await refreshed.json() : null;
+      if (isLedgerStats(next)) setStats(next);
     } catch (error) {
       setStatus(`Collection failed: ${error instanceof Error ? error.message : String(error)}`);
     }

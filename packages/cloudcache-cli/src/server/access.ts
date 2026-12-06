@@ -4,6 +4,8 @@
 // the token is signed by the team's Access keys, names this application's AUD tag, comes from the
 // team's issuer, and is within its validity window.
 
+import { logWarn } from "./log.js";
+
 export type AccessConfig = Readonly<{
   /** The Zero Trust team domain, e.g. `example.cloudflareaccess.com`. */
   teamDomain: string;
@@ -35,35 +37,47 @@ const inFlight = new Map<string, Promise<KeySet>>();
 /** The team's keys could not be fetched and none were cached: authorization cannot be decided. */
 export class AccessKeysUnavailable extends Error {}
 
-type JwtHeader = { alg?: unknown; kid?: unknown };
-type JwtClaims = {
-  aud?: unknown;
-  iss?: unknown;
-  exp?: unknown;
-  nbf?: unknown;
-  email?: unknown;
-  common_name?: unknown;
-};
+/** The fields of a JSON object; anything else (null, arrays, numbers) is not one. */
+function objectFields(value: unknown): Map<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  return new Map(Object.entries(value));
+}
 
 function base64UrlBytes(part: string): Uint8Array<ArrayBuffer> {
   const padded = part.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(part.length / 4) * 4, "=");
   return Uint8Array.from(atob(padded), (ch) => ch.charCodeAt(0));
 }
 
-function base64UrlJson(part: string): unknown {
-  return JSON.parse(new TextDecoder().decode(base64UrlBytes(part)));
+/** A token segment's JSON object, or null when it is not base64url JSON of an object. */
+function base64UrlObject(part: string): Map<string, unknown> | null {
+  try {
+    return objectFields(JSON.parse(new TextDecoder().decode(base64UrlBytes(part))));
+  } catch {
+    return null;
+  }
+}
+
+/** An RSA signing key from a JWKS entry, or null for any other kind of entry. */
+function rsaJwk(entry: unknown): { kid: string; jwk: JsonWebKey } | null {
+  const fields = objectFields(entry);
+  const kid = fields?.get("kid");
+  const n = fields?.get("n");
+  const e = fields?.get("e");
+  if (fields?.get("kty") !== "RSA" || typeof kid !== "string" || typeof n !== "string" || typeof e !== "string") return null;
+  return { kid, jwk: { kty: "RSA", n, e } };
 }
 
 async function fetchKeys(teamDomain: string, fetchFn: FetchLike, now: number): Promise<KeySet> {
   const res = await fetchFn(`https://${teamDomain}/cdn-cgi/access/certs`, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`Access certs: HTTP ${res.status}`);
-  const body = (await res.json()) as { keys?: (JsonWebKey & { kid?: string })[] };
+  const entries = objectFields(await res.json())?.get("keys");
+  const rsa = (Array.isArray(entries) ? entries : []).map(rsaJwk).filter((k) => k !== null);
   const keys = new Map<string, CryptoKey>();
-  for (const jwk of body.keys ?? []) {
-    if (typeof jwk.kid !== "string" || jwk.kty !== "RSA") continue;
-    const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
-    keys.set(jwk.kid, key);
-  }
+  await Promise.all(
+    rsa.map(async ({ kid, jwk }) => {
+      keys.set(kid, await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]));
+    }),
+  );
   const set = { keys, fetchedAt: now };
   keySets.set(teamDomain, set);
   return set;
@@ -84,7 +98,7 @@ async function refreshKeys(teamDomain: string, fetchFn: FetchLike, now: number):
   } catch (error) {
     const cached = keySets.get(teamDomain);
     if (cached === undefined) throw new AccessKeysUnavailable(`cannot fetch Access keys for ${teamDomain}: ${String(error)}`);
-    console.warn(JSON.stringify({ message: "Access key refresh failed; using cached keys", teamDomain, error: String(error) }));
+    logWarn({ message: "Access key refresh failed; using cached keys", teamDomain, error: String(error) });
     // Back off: the next attempt waits as long as an unknown key ID would.
     cached.fetchedAt = Math.max(cached.fetchedAt, now - KEYS_TTL_MS + REFETCH_MIN_MS);
     return cached;
@@ -106,19 +120,15 @@ export async function verifyAccessJwt(
   now: number = Date.now(),
 ): Promise<AccessIdentity | null> {
   const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  const [headerPart, claimsPart, signaturePart] = parts as [string, string, string];
-  let header: JwtHeader;
-  let claims: JwtClaims;
-  try {
-    header = base64UrlJson(headerPart) as JwtHeader;
-    claims = base64UrlJson(claimsPart) as JwtClaims;
-  } catch {
-    return null;
-  }
-  if (header.alg !== "RS256" || typeof header.kid !== "string") return null;
+  const [headerPart, claimsPart, signaturePart] = parts;
+  if (parts.length !== 3 || headerPart === undefined || claimsPart === undefined || signaturePart === undefined) return null;
+  const header = base64UrlObject(headerPart);
+  const claims = base64UrlObject(claimsPart);
+  if (header === null || claims === null) return null;
+  const kid = header.get("kid");
+  if (header.get("alg") !== "RS256" || typeof kid !== "string") return null;
 
-  const key = await keyFor(config, header.kid, fetchFn, now);
+  const key = await keyFor(config, kid, fetchFn, now);
   if (key === null) return null;
   const signed = new TextEncoder().encode(`${headerPart}.${claimsPart}`);
   let signature: Uint8Array<ArrayBuffer>;
@@ -129,15 +139,20 @@ export async function verifyAccessJwt(
   }
   if (!(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signed))) return null;
 
-  const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  const aud = claims.get("aud");
+  const audiences: unknown[] = Array.isArray(aud) ? aud : [aud];
   if (!audiences.includes(config.aud)) return null;
-  if (claims.iss !== `https://${config.teamDomain}`) return null;
+  if (claims.get("iss") !== `https://${config.teamDomain}`) return null;
   const nowS = now / 1000;
-  if (typeof claims.exp !== "number" || claims.exp + CLOCK_SKEW_S < nowS) return null;
-  if (typeof claims.nbf === "number" && claims.nbf - CLOCK_SKEW_S > nowS) return null;
+  const exp = claims.get("exp");
+  const nbf = claims.get("nbf");
+  if (typeof exp !== "number" || exp + CLOCK_SKEW_S < nowS) return null;
+  if (typeof nbf === "number" && nbf - CLOCK_SKEW_S > nowS) return null;
 
-  if (typeof claims.email === "string" && claims.email.length > 0) return { email: claims.email };
-  if (typeof claims.common_name === "string" && claims.common_name.length > 0) return { serviceToken: claims.common_name };
+  const email = claims.get("email");
+  const commonName = claims.get("common_name");
+  if (typeof email === "string" && email.length > 0) return { email };
+  if (typeof commonName === "string" && commonName.length > 0) return { serviceToken: commonName };
   return null;
 }
 
