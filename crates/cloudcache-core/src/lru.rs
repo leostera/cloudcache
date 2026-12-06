@@ -2,11 +2,50 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::BlobHash;
 
+/// Whether a blob is already in R2, so evicting it locally loses nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    InR2,
+    LocalOnly,
+}
+
+/// Which blobs an eviction may remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictionPolicy {
+    /// Only blobs confirmed in R2: the cache has a remote to refetch them from.
+    DurableOnly,
+    /// Any unpinned blob: there is no remote, so the local cache is the only copy anyway.
+    Any,
+}
+
+/// A blob an eviction removed, for the caller to delete from disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evicted {
+    pub hash: BlobHash,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    size: u64,
+    generation: u64,
+}
+
+/// A use of a blob, in order; stale once the blob is used again (its generation moves on).
+#[derive(Debug, Clone, Copy)]
+struct Use {
+    hash: BlobHash,
+    generation: u64,
+}
+
+#[derive(Debug)]
 pub struct LruState {
-    entries: HashMap<BlobHash, (u64, u64)>, // hash -> (size, gen)
-    queue: VecDeque<(BlobHash, u64)>,       // (hash, gen)
-    pinned: HashMap<BlobHash, u32>,         // active-read pin refcounts
-    confirmed_in_r2: HashSet<BlobHash>,     // blobs durable in R2 (eligible for eviction)
+    entries: HashMap<BlobHash, Entry>,
+    queue: VecDeque<Use>,
+    /// Active-read pin refcounts.
+    pinned: HashMap<BlobHash, u32>,
+    /// Blobs durable in R2 (eligible for eviction under `EvictionPolicy::DurableOnly`).
+    confirmed_in_r2: HashSet<BlobHash>,
     next_gen: u64,
     total_bytes: u64,
 }
@@ -46,28 +85,38 @@ impl LruState {
     }
 
     pub fn touch(&mut self, hash: &BlobHash) -> bool {
-        if let Some((_size, gen_slot)) = self.entries.get_mut(hash) {
+        if let Some(entry) = self.entries.get_mut(hash) {
             let g = self.next_gen;
             self.next_gen += 1;
-            *gen_slot = g;
-            self.queue.push_back((*hash, g));
+            entry.generation = g;
+            self.queue.push_back(Use {
+                hash: *hash,
+                generation: g,
+            });
             true
         } else {
             false
         }
     }
 
-    pub fn insert(&mut self, hash: BlobHash, size: u64, durable_in_r2: bool) {
+    pub fn insert(&mut self, hash: BlobHash, size: u64, durability: Durability) {
         let g = self.next_gen;
         self.next_gen += 1;
-        if let Some((old_size, _)) = self.entries.insert(hash, (size, g)) {
-            self.total_bytes = self.total_bytes.saturating_sub(old_size);
+        let entry = Entry {
+            size,
+            generation: g,
+        };
+        if let Some(old) = self.entries.insert(hash, entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.size);
         }
         self.total_bytes += size;
-        if durable_in_r2 {
+        if durability == Durability::InR2 {
             self.confirmed_in_r2.insert(hash);
         }
-        self.queue.push_back((hash, g));
+        self.queue.push_back(Use {
+            hash,
+            generation: g,
+        });
     }
 
     pub fn mark_confirmed_in_r2(&mut self, hash: BlobHash) {
@@ -92,31 +141,35 @@ impl LruState {
         &mut self,
         max_bytes: u64,
         protect: Option<BlobHash>,
-        require_r2: bool,
-    ) -> Vec<(BlobHash, u64)> {
+        policy: EvictionPolicy,
+    ) -> Vec<Evicted> {
         let mut evicted = Vec::new();
         let mut deferred = Vec::new();
         while self.total_bytes > max_bytes {
-            let Some((hash, g)) = self.queue.pop_front() else {
+            let Some(used) = self.queue.pop_front() else {
                 break;
             };
-            let Some(&(size, cur_gen)) = self.entries.get(&hash) else {
+            let Some(&entry) = self.entries.get(&used.hash) else {
                 continue;
             };
-            if cur_gen != g {
+            if entry.generation != used.generation {
                 continue;
             }
+            let hash = used.hash;
             // Never evict a protected blob, a pinned active-read blob, or an unconfirmed local write.
             if Some(hash) == protect
                 || self.pinned.contains_key(&hash)
-                || (require_r2 && !self.confirmed_in_r2.contains(&hash))
+                || (policy == EvictionPolicy::DurableOnly && !self.confirmed_in_r2.contains(&hash))
             {
-                deferred.push((hash, g));
+                deferred.push(used);
                 continue;
             }
             self.entries.remove(&hash);
-            self.total_bytes = self.total_bytes.saturating_sub(size);
-            evicted.push((hash, size));
+            self.total_bytes = self.total_bytes.saturating_sub(entry.size);
+            evicted.push(Evicted {
+                hash,
+                size: entry.size,
+            });
         }
         for item in deferred {
             self.queue.push_front(item);

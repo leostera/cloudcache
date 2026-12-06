@@ -239,7 +239,6 @@ dependencies = [
 name = "cloudcache-core"
 version = "0.3.0"
 dependencies = [
- "anyhow",
  "loom",
  "parking_lot",
  "tokio",

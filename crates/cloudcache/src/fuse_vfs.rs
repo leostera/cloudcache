@@ -18,7 +18,7 @@ use fuser::{
 use parking_lot::RwLock;
 use tokio::runtime::Handle;
 
-use crate::blob_store::{BlobStore, read_exact_slice, read_file_range};
+use crate::blob_store::{BlobStore, FileInBlob, read_exact_slice, read_file_range};
 use crate::manifest::{BlobEncoding, BlobHash, EntryKind, Manifest};
 use crate::vfs::FsStats;
 
@@ -346,14 +346,13 @@ impl Filesystem for CloudCacheFuse {
                 blob_offset,
                 size: file_size,
             } => {
-                match self.rt.block_on(self.blobs.read_slice(
-                    blob_hash,
+                let file = FileInBlob {
+                    blob: blob_hash,
                     encoding,
                     blob_offset,
-                    file_size,
-                    off,
-                    size,
-                )) {
+                    size: file_size,
+                };
+                match self.rt.block_on(self.blobs.read_slice(file, off, size)) {
                     Ok(data) => reply.data(&data),
                     Err(_) => reply.error(libc::EIO),
                 }

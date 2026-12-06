@@ -6,7 +6,7 @@ use loom::future::block_on;
 use loom::thread;
 
 use crate::BlobHash;
-use crate::lru::LruState;
+use crate::lru::{Durability, EvictionPolicy, LruState};
 use crate::singleflight::Singleflight;
 use crate::sync::{Arc, AtomicUsize, Mutex, Ordering, RwLock};
 
@@ -25,7 +25,7 @@ fn loom_lru_pin_blocks_concurrent_eviction() {
 
         {
             let mut g = lru.lock();
-            g.insert(h1, 100, true);
+            g.insert(h1, 100, Durability::InR2);
             // Reader acquires active-read pin before concurrent eviction begins.
             assert!(g.touch(&h1));
             g.pin(h1);
@@ -39,7 +39,7 @@ fn loom_lru_pin_blocks_concurrent_eviction() {
                 let mut g = lru1.lock();
                 assert!(g.contains(&h1), "pinned blob h1 was evicted mid-read!");
                 g.unpin(h1);
-                g.evict_over(cap, None, true);
+                g.evict_over(cap, None, EvictionPolicy::DurableOnly);
             }
         });
 
@@ -47,13 +47,13 @@ fn loom_lru_pin_blocks_concurrent_eviction() {
         let t2 = thread::spawn(move || {
             {
                 let mut g = lru2.lock();
-                g.insert(h2, 100, true);
-                g.evict_over(cap, Some(h2), true);
+                g.insert(h2, 100, Durability::InR2);
+                g.evict_over(cap, Some(h2), EvictionPolicy::DurableOnly);
             }
             {
                 let mut g = lru2.lock();
-                g.insert(h3, 100, true);
-                g.evict_over(cap, Some(h3), true);
+                g.insert(h3, 100, Durability::InR2);
+                g.evict_over(cap, Some(h3), EvictionPolicy::DurableOnly);
             }
         });
 
@@ -74,7 +74,7 @@ fn loom_lru_unconfirmed_write_blocks_eviction_until_r2_ack() {
 
         let lru1 = lru.clone();
         let t1 = thread::spawn(move || {
-            lru1.lock().insert(local_write, 100, false);
+            lru1.lock().insert(local_write, 100, Durability::LocalOnly);
             thread::yield_now();
             {
                 let mut g = lru1.lock();
@@ -83,15 +83,15 @@ fn loom_lru_unconfirmed_write_blocks_eviction_until_r2_ack() {
                     "unconfirmed local write evicted before R2 ack!"
                 );
                 g.mark_confirmed_in_r2(local_write);
-                g.evict_over(cap, None, true);
+                g.evict_over(cap, None, EvictionPolicy::DurableOnly);
             }
         });
 
         let lru2 = lru.clone();
         let t2 = thread::spawn(move || {
             let mut g = lru2.lock();
-            g.insert(other, 100, true);
-            g.evict_over(cap, Some(other), true);
+            g.insert(other, 100, Durability::InR2);
+            g.evict_over(cap, Some(other), EvictionPolicy::DurableOnly);
         });
 
         t1.join().unwrap();
@@ -122,7 +122,7 @@ fn loom_tokio_async_singleflight_deduplicates_and_cleans_up() {
                     let _guard = sf.lock(target).await;
                     if !lru.lock().touch(&target) {
                         fetches.fetch_add(1, Ordering::SeqCst);
-                        lru.lock().insert(target, 64, true);
+                        lru.lock().insert(target, 64, Durability::InR2);
                     }
                 });
             })

@@ -11,7 +11,27 @@ pub mod sync;
 #[cfg(all(test, loom))]
 mod loom_tests;
 
-use anyhow::{Context, Result, bail};
+use std::fmt::Write as _;
+
+/// A string that is not a BLAKE3 hash in hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidBlobHash {
+    /// Not 64 characters long.
+    Length(usize),
+    /// Contains a character that is not a hex digit.
+    NotHex(String),
+}
+
+impl std::fmt::Display for InvalidBlobHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Length(len) => write!(f, "invalid blob hash length: {len}"),
+            Self::NotHex(s) => write!(f, "invalid hex in hash {s}"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidBlobHash {}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlobHash(pub [u8; 32]);
@@ -22,20 +42,21 @@ impl BlobHash {
     pub fn to_hex(self) -> String {
         let mut s = String::with_capacity(64);
         for b in self.0 {
-            use std::fmt::Write as _;
             let _ = write!(&mut s, "{b:02x}");
         }
         s
     }
 
-    pub fn from_hex(s: &str) -> Result<Self> {
+    pub fn from_hex(s: &str) -> Result<Self, InvalidBlobHash> {
         if s.len() != 64 {
-            bail!("invalid blob hash length: {}", s.len());
+            return Err(InvalidBlobHash::Length(s.len()));
         }
         let mut out = [0u8; 32];
-        for i in 0..32 {
-            out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
-                .with_context(|| format!("invalid hex in hash {s}"))?;
+        for (i, byte) in out.iter_mut().enumerate() {
+            let digits = s.get(i * 2..i * 2 + 2);
+            *byte = digits
+                .and_then(|d| u8::from_str_radix(d, 16).ok())
+                .ok_or_else(|| InvalidBlobHash::NotHex(s.to_owned()))?;
         }
         Ok(Self(out))
     }

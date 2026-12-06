@@ -20,6 +20,12 @@ pub struct Singleflight<K> {
     inflight: Mutex<HashMap<K, Entry>>,
 }
 
+impl<K> std::fmt::Debug for Singleflight<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Singleflight").finish_non_exhaustive()
+    }
+}
+
 impl<K: Eq + Hash + Clone> Default for Singleflight<K> {
     fn default() -> Self {
         Self::new()
@@ -89,6 +95,14 @@ pub struct SingleflightGuard<'a, K: Eq + Hash> {
     parent: &'a Singleflight<K>,
     key: K,
     _guard: OwnedMutexGuard<()>,
+}
+
+impl<K: Eq + Hash + std::fmt::Debug> std::fmt::Debug for SingleflightGuard<'_, K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleflightGuard")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<K: Eq + Hash> Drop for SingleflightGuard<'_, K> {

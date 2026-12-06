@@ -10,7 +10,6 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 tokio = { version = "1", features = ["sync"] }
 
 [target.'cfg(not(loom))'.dependencies]

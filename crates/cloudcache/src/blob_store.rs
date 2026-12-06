@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use cloudcache_core::lru::LruState;
+use cloudcache_core::lru::{Durability, Evicted, EvictionPolicy, LruState};
 use cloudcache_core::singleflight::Singleflight;
 use cloudcache_core::sync::Mutex;
 use walkdir::WalkDir;
 
 use crate::manifest::{BlobEncoding, BlobHash, blob_path};
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct CacheStats {
     pub local_hits: AtomicU64,
     pub remote_fetches: AtomicU64,
@@ -48,6 +48,16 @@ pub struct CacheStatsSnapshot {
     pub uploaded_bytes: u64,
 }
 
+/// Where a file's bytes are: `size` bytes at `blob_offset` in a (possibly compressed) blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileInBlob {
+    pub blob: BlobHash,
+    pub encoding: BlobEncoding,
+    pub blob_offset: u64,
+    pub size: u64,
+}
+
+#[derive(Debug)]
 pub struct BlobStore {
     cache_dir: PathBuf,
     max_bytes: u64,
@@ -85,7 +95,7 @@ impl BlobStore {
                 continue;
             };
             if let Ok(meta) = entry.metadata() {
-                lru.insert(hash, meta.len(), true);
+                lru.insert(hash, meta.len(), Durability::InR2);
             }
         }
         let http = build_http_client(64, auth)?;
@@ -154,7 +164,10 @@ impl BlobStore {
         }
         let wire_bytes = match fetched {
             Some(b) => b,
-            None => return Err(last_err.unwrap()).with_context(|| format!("GET {url}")),
+            None => {
+                let cause = last_err.unwrap_or_else(|| anyhow::anyhow!("no attempt was made"));
+                return Err(cause).with_context(|| format!("GET {url}"));
+            }
         };
 
         // Always verify blake3(wire_bytes) == hash BEFORE feeding bytes to zstd decoder
@@ -188,30 +201,31 @@ impl BlobStore {
 
         let to_remove = {
             let mut lru = self.lru.lock();
-            lru.insert(hash, local_size, true);
-            lru.evict_over(self.max_bytes, Some(hash), self.remote_url.is_some())
+            lru.insert(hash, local_size, Durability::InR2);
+            lru.evict_over(self.max_bytes, Some(hash), self.eviction_policy())
         };
         self.remove_evicted(to_remove).await;
 
         Ok(local_path)
     }
 
-    /// Read `[file_offset .. file_offset + count]` from a file stored inside `blob_hash`
-    /// at `[blob_offset .. blob_offset + file_size]`, pinning the blob in the local LRU while
-    /// the read is in flight (enforcing `specs/lru-eviction-safety.spock`).
-    pub async fn read_slice(
-        &self,
-        blob_hash: BlobHash,
-        encoding: BlobEncoding,
-        blob_offset: u64,
-        file_size: u64,
-        file_offset: u64,
-        count: u32,
-    ) -> Result<Vec<u8>> {
-        if file_offset >= file_size {
+    /// Which blobs eviction may remove: with a remote, only those it can refetch.
+    fn eviction_policy(&self) -> EvictionPolicy {
+        if self.remote_url.is_some() {
+            EvictionPolicy::DurableOnly
+        } else {
+            EvictionPolicy::Any
+        }
+    }
+
+    /// Reads up to `count` bytes at `offset` within `file`, pinning its blob in the local LRU
+    /// while the read is in flight (enforcing `specs/lru-eviction-safety.spock`).
+    pub async fn read_slice(&self, file: FileInBlob, offset: u64, count: u32) -> Result<Vec<u8>> {
+        if offset >= file.size {
             return Ok(Vec::new());
         }
-        let path = self.ensure_local_pinned(blob_hash, encoding).await?;
+        let blob_hash = file.blob;
+        let path = self.ensure_local_pinned(blob_hash, file.encoding).await?;
         struct UnpinGuard<'a> {
             lru: &'a Mutex<LruState>,
             hash: BlobHash,
@@ -225,8 +239,8 @@ impl BlobStore {
             lru: &self.lru,
             hash: blob_hash,
         };
-        let to_read = (file_size - file_offset).min(count as u64) as usize;
-        let abs_offset = blob_offset + file_offset;
+        let to_read = (file.size - offset).min(u64::from(count)) as usize;
+        let abs_offset = file.blob_offset + offset;
         tokio::task::spawn_blocking(move || read_exact_slice(&path, abs_offset, to_read)).await?
     }
 
@@ -257,11 +271,15 @@ impl BlobStore {
         if !local_path.exists() {
             self.write_local_blob(&local_path, &bytes).await?;
         }
-        let has_remote = self.remote_url.is_some();
+        // Until it is uploaded, a blob written here exists only here (when there is a remote).
+        let durability = match self.eviction_policy() {
+            EvictionPolicy::DurableOnly => Durability::LocalOnly,
+            EvictionPolicy::Any => Durability::InR2,
+        };
         let to_remove = {
             let mut lru = self.lru.lock();
-            lru.insert(hash, size, !has_remote);
-            lru.evict_over(self.max_bytes, Some(hash), has_remote)
+            lru.insert(hash, size, durability);
+            lru.evict_over(self.max_bytes, Some(hash), self.eviction_policy())
         };
         self.remove_evicted(to_remove).await;
 
@@ -277,7 +295,7 @@ impl BlobStore {
                     let to_remove = {
                         let mut lru = this.lru.lock();
                         lru.mark_confirmed_in_r2(hash);
-                        lru.evict_over(this.max_bytes, None, true)
+                        lru.evict_over(this.max_bytes, None, EvictionPolicy::DurableOnly)
                     };
                     this.remove_evicted(to_remove).await;
                 }
@@ -286,14 +304,14 @@ impl BlobStore {
         Ok(hash)
     }
 
-    async fn remove_evicted(&self, evicted: Vec<(BlobHash, u64)>) {
-        for (ev_hash, ev_size) in evicted {
-            let p = self.path_for(&ev_hash);
+    async fn remove_evicted(&self, evicted: Vec<Evicted>) {
+        for ev in evicted {
+            let p = self.path_for(&ev.hash);
             let _ = tokio::fs::remove_file(&p).await;
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
             self.stats
                 .evicted_bytes
-                .fetch_add(ev_size, Ordering::Relaxed);
+                .fetch_add(ev.size, Ordering::Relaxed);
         }
     }
 

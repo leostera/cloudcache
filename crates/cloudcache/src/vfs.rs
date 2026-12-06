@@ -15,7 +15,7 @@ use nfsserve::nfs::{
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use parking_lot::{Mutex, RwLock};
 
-use crate::blob_store::{BlobStore, read_exact_slice, read_file_range};
+use crate::blob_store::{BlobStore, FileInBlob, read_exact_slice, read_file_range};
 use crate::manifest::{BlobEncoding, BlobHash, EntryKind, Manifest, ManifestEntry};
 
 #[derive(Default)]
@@ -489,7 +489,16 @@ impl NFSFileSystem for CloudCacheFs {
                 }
                 let data = self
                     .blobs
-                    .read_slice(blob_hash, encoding, blob_offset, size, offset, count)
+                    .read_slice(
+                        FileInBlob {
+                            blob: blob_hash,
+                            encoding,
+                            blob_offset,
+                            size,
+                        },
+                        offset,
+                        count,
+                    )
                     .await
                     .map_err(|e| {
                         eprintln!("read error for blob {blob_hash:?}: {e:#}");
