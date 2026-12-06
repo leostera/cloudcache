@@ -71,3 +71,12 @@ jobs:
         run: cargo build --release
       - name: Run full verification suite
         run: bun run check
+
+  semguard:
+    name: semguard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: leostera/semguard@v0.7
+        with:
+          version: v0.7
