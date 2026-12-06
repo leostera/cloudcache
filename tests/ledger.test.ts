@@ -225,6 +225,25 @@ describe("usage ledger", () => {
     expect(await status(`${w.apiUrl}/m/pnpm-again`, { method: "HEAD" })).toBe(200);
   });
 
+  test("a root is served only as the object its references were parsed from", async () => {
+    // specs/root-publish-race.spock: another publisher's put lands after this commit, and its own
+    // commit has not happened (or was rejected). Its manifest must not be served under our refs.
+    const { dir, w } = await setup();
+    const ours = await makeTree(dir, "ours", { ours: "export const ours = 1;\n" });
+    const theirs = await makeTree(dir, "theirs", { theirs: "export const theirs = 2;\n" });
+    await push(w, ours, "pnpm-raced");
+    expect(await status(`${w.apiUrl}/m/pnpm-raced`, { method: "HEAD" })).toBe(200);
+
+    const bucket = await w.mf.getR2Bucket("BUCKET");
+    await bucket.put("m/pnpm-raced", await readFile(theirs.manifest));
+    expect(await status(`${w.apiUrl}/m/pnpm-raced`, { method: "HEAD" })).toBe(404);
+    expect(await status(`${w.apiUrl}/m/pnpm-raced`)).toBe(404);
+
+    // The next publish binds the root to its own object again.
+    await push(w, ours, "pnpm-raced");
+    expect(await status(`${w.apiUrl}/m/pnpm-raced`)).toBe(200);
+  });
+
   test("a bucket that predates the ledger is indexed, and serves meanwhile", async () => {
     const { dir, w } = await setup();
     const tree = await makeTree(dir, "pre", { legacy: "export const legacy = 1;\n", other: "export const other = 2;\n" });

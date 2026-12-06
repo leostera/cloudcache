@@ -8,7 +8,7 @@ import { accessConfig, verifyAccessJwt } from "./access.js";
 import { type BlobRef, type CloudCacheLedger, type LedgerEnv, type RootKind, blobKey, rootKey, stagingKey } from "./ledger.js";
 import { ManifestDecodeError, manifestBlobRefs, toHex } from "./manifest.js";
 import { ProtoDecodeError, actionResultRefs, treeFileRefs, type Digest } from "./reapi.js";
-import type { DurableObjectStubLike, R2BucketLike, R2UploadedPartLike } from "./types.js";
+import type { DurableObjectStubLike, R2BucketLike, R2ObjectLike, R2UploadedPartLike } from "./types.js";
 
 export { CloudCacheLedger } from "./ledger.js";
 export type * from "./types.js";
@@ -283,14 +283,14 @@ app.put("/bazel/cas/:hash", async (c) => {
   if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
   const l = ledger(c.env);
   await l.beginUpload("cas", hash);
-  let stored: unknown;
+  let stored: R2ObjectLike | null;
   try {
     // R2 verifies the SHA-256 while streaming and stores nothing on mismatch.
     stored = await c.env.BUCKET.put(blobKey({ ns: "cas", hash }), c.req.raw.body ?? new Uint8Array(), { sha256: hash });
   } catch (error) {
     return c.text(`rejected: ${String(error)}`, 400);
   }
-  const size = (stored as { size?: number } | null)?.size ?? Number(c.req.header("content-length") ?? "0");
+  const size = stored?.size ?? Number(c.req.header("content-length") ?? "0");
   await l.finishUpload("cas", hash, size);
   return c.body(null, 200);
 });
@@ -325,14 +325,16 @@ app.put("/bazel/ac/:hash", async (c) => {
 
 // ---- shared handlers ----------------------------------------------------------------------
 
-async function serveObject(c: AppContext, key: string, cacheControl: string): Promise<Response> {
+/** Serves an R2 object; with `etag`, only that version of it (any other is a miss). */
+async function serveObject(c: AppContext, key: string, cacheControl: string, etag: string | null = null): Promise<Response> {
+  const wanted = (o: { etag?: string } | null): boolean => o !== null && (etag === null || o.etag === etag);
   if (c.req.raw.method === "HEAD") {
     const head = await c.env.BUCKET.head(key);
-    if (!head) return c.body(null, 404);
-    return c.body(null, 200, { "content-length": String(head.size) });
+    if (!wanted(head)) return c.body(null, 404);
+    return c.body(null, 200, { "content-length": String(head?.size ?? 0) });
   }
   const object = await c.env.BUCKET.get(key);
-  if (!object) return c.text("not found", 404);
+  if (object === null || !wanted(object)) return c.text("not found", 404);
   return c.body(object.body, 200, {
     "content-type": "application/octet-stream",
     "content-length": String(object.size),
@@ -340,23 +342,28 @@ async function serveObject(c: AppContext, key: string, cacheControl: string): Pr
   });
 }
 
-/** Serves a root only when the ledger says it is live; the lookup refreshes it. */
+/**
+ * Serves a root only when the ledger says it is live, and only the object its references were
+ * parsed from: another publisher's object at the same key is a miss. The lookup refreshes it.
+ */
 async function serveRoot(c: AppContext, kind: RootKind, name: string): Promise<Response> {
-  if (!(await ledger(c.env).use(kind, name))) {
+  const lookup = await ledger(c.env).use(kind, name);
+  if (!lookup.live) {
     return c.req.raw.method === "HEAD" ? c.body(null, 404) : c.text("not found", 404);
   }
-  return serveObject(c, rootKey(kind, name), "no-store");
+  return serveObject(c, rootKey(kind, name), "no-store", lookup.etag);
 }
 
 /**
  * Stores a root's object, then commits it in the ledger, which checks every reference. A rejected
- * object is deleted again, since collection only knows objects the ledger committed. If that
- * races with a successful publish of the same name, the root is live without its object, which a
- * lookup reports as a miss.
+ * object is deleted again, since collection only knows objects the ledger committed. The ledger
+ * binds the references to this object's etag, so if puts and commits of the same name interleave,
+ * or the deletion removes another publisher's object, a lookup is a miss rather than a manifest
+ * whose blobs collection may delete (specs/root-publish-race.spock).
  */
 async function publishRoot(c: AppContext, kind: RootKind, name: string, body: Uint8Array, refs: BlobRef[]): Promise<Response> {
-  await c.env.BUCKET.put(rootKey(kind, name), body);
-  const result = await ledger(c.env).publish(kind, name, body.byteLength, refs);
+  const stored = await c.env.BUCKET.put(rootKey(kind, name), body);
+  const result = await ledger(c.env).publish(kind, name, body.byteLength, refs, stored?.etag ?? null);
   if (!result.ok) {
     await c.env.BUCKET.delete(rootKey(kind, name));
     return c.json({ error: "references missing blobs", missing: result.missing.slice(0, 100), count: result.missing.length }, 409);

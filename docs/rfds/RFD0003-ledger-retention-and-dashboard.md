@@ -184,6 +184,12 @@ transaction; only R2 I/O interleaves.
   before (and the condition `last_used_at < cutoff` no longer holds) or after (and recreates the
   root). If the collector's R2 delete of the manifest lands after a re-publish's R2 put, the root
   exists without its object: `GET` returns `404`, the client reinstalls and republishes.
+- **Concurrent publishes of one name.** Each publish puts the object, then commits its references,
+  so two clients with different contents (non-hermetic Bazel actions, non-reproducible installs)
+  can leave one's object in R2 and the other's references in the ledger, and collection would
+  delete blobs the served object references. The ledger binds a root's references to the R2 etag
+  of the object they came from, and a lookup serves only that object; anything else is a miss.
+  `specs/root-publish-race.spock` proves it, and its bug model is the unbound ledger.
 - **Long-lived mounts.** The daemon refreshes mounted trees every 6 hours. Neither retention
   (at least one day) nor the budget (which skips roots used within the last day) can expire a
   tree in between. `specs/mount-retention.spock` proves this, and its bug models show that a

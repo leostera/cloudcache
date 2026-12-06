@@ -19,6 +19,7 @@ export interface R2ObjectLike {
   readonly key?: string;
   readonly size: number;
   readonly uploaded?: Date;
+  readonly etag?: string;
 }
 
 export interface R2ObjectBodyLike extends R2ObjectLike {
@@ -43,7 +44,7 @@ export type R2PutValue = ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferV
 export interface R2BucketLike {
   head(key: string): Promise<R2ObjectLike | null>;
   get(key: string): Promise<R2ObjectBodyLike | null>;
-  put(key: string, value: R2PutValue, options?: { sha256?: string }): Promise<unknown>;
+  put(key: string, value: R2PutValue, options?: { sha256?: string }): Promise<R2ObjectLike | null>;
   delete(keys: string | string[]): Promise<void>;
   list(options: { prefix: string; cursor?: string; limit?: number }): Promise<R2ListResultLike>;
   createMultipartUpload(key: string): Promise<R2MultipartUploadLike>;

@@ -86,6 +86,9 @@ const REINDEX_BLOB_PAGE = 1000;
 const REINDEX_MANIFEST_PAGE = 50;
 const FALLBACK_HEAD_LIMIT = 200;
 
+/** A root lookup: live with the etag its references are bound to (`null`: unbound), or a miss. */
+export type RootLookup = Readonly<{ live: true; etag: string | null } | { live: false }>;
+
 export function parsePolicy(env: LedgerEnv): Policy {
   const days = env.RETENTION_DAYS === undefined || env.RETENTION_DAYS === "" ? DEFAULT_RETENTION_DAYS : Number(env.RETENTION_DAYS);
   if (!Number.isFinite(days) || days < MIN_RETENTION_DAYS) {
@@ -141,6 +144,7 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS roots (
   kind TEXT NOT NULL, name TEXT NOT NULL, tool TEXT NOT NULL, bytes INTEGER NOT NULL,
   created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL, hits INTEGER NOT NULL DEFAULT 0,
+  etag TEXT,
   PRIMARY KEY (kind, name)
 );
 CREATE INDEX IF NOT EXISTS roots_by_use ON roots (last_used_at);
@@ -176,6 +180,11 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     this.policy = parsePolicy(env);
     void ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(SCHEMA);
+      const columns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(roots)").toArray();
+      if (!columns.some((c) => c.name === "etag")) {
+        // Ledgers from 0.3 and earlier: their roots stay unbound until republished.
+        this.ctx.storage.sql.exec("ALTER TABLE roots ADD COLUMN etag TEXT");
+      }
       if (this.meta("created_at") === null) {
         this.setMeta("created_at", String(Date.now()));
         // A new instance on an empty bucket has nothing to index.
@@ -340,9 +349,12 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
 
   /**
    * The commit point of a publish: atomically checks every reference is live, refreshes them, and
-   * records the root with exactly these references.
+   * records the root with exactly these references, bound to the R2 etag of the object they were
+   * parsed from. Two publishes of one name can interleave their puts and commits, so the object in
+   * R2 may be another client's; lookups serve it only if its etag is this one
+   * (specs/root-publish-race.spock). `null` leaves the root unbound (indexing without an etag).
    */
-  async publish(kind: RootKind, name: string, bytes: number, refs: BlobRef[]): Promise<PublishResult> {
+  async publish(kind: RootKind, name: string, bytes: number, refs: BlobRef[], etag: string | null): Promise<PublishResult> {
     if (!this.isComplete()) {
       for (const ns of ["b", "cas"] as const) {
         const unknown = refs.filter((r) => r.ns === ns && this.blobRow(ns, r.hash) === undefined).map((r) => r.hash);
@@ -354,14 +366,15 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
       const missing = refs.filter((r) => this.blobRow(r.ns, r.hash)?.state !== "live").map((r) => r.hash);
       if (missing.length > 0) return { ok: false, missing };
       this.ctx.storage.sql.exec(
-        `INSERT INTO roots (kind, name, tool, bytes, created_at, last_used_at, hits) VALUES (?, ?, ?, ?, ?, ?, 0)
-         ON CONFLICT (kind, name) DO UPDATE SET bytes = excluded.bytes, last_used_at = excluded.last_used_at`,
+        `INSERT INTO roots (kind, name, tool, bytes, created_at, last_used_at, hits, etag) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+         ON CONFLICT (kind, name) DO UPDATE SET bytes = excluded.bytes, last_used_at = excluded.last_used_at, etag = excluded.etag`,
         kind,
         name,
         toolOf(kind, name),
         bytes,
         now,
         now,
+        etag,
       );
       this.ctx.storage.sql.exec("DELETE FROM refs WHERE kind = ? AND name = ?", kind, name);
       for (const ns of ["b", "cas"] as const) {
@@ -384,9 +397,15 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     });
   }
 
-  /** A lookup of a root: refreshes and counts a hit when live, counts a miss otherwise. */
-  async use(kind: RootKind, name: string): Promise<boolean> {
-    let live = this.rootExists(kind, name);
+  /**
+   * A lookup of a root: refreshes and counts a hit when live, counts a miss otherwise. A live root
+   * comes with the etag of the object its references belong to, or `null` when unbound.
+   */
+  async use(kind: RootKind, name: string): Promise<RootLookup> {
+    const row = this.ctx.storage.sql
+      .exec<{ etag: string | null }>("SELECT etag FROM roots WHERE kind = ? AND name = ?", kind, name)
+      .toArray()[0];
+    let live = row !== undefined;
     if (!live && kind === "tree" && !this.isComplete()) {
       // While indexing, a manifest uploaded before the ledger existed is live if it is in R2;
       // indexing records its refs. Anything newer went through `publish`.
@@ -413,7 +432,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
         live ? 0 : 1,
       );
     });
-    return live;
+    return live ? { live: true, etag: row?.etag ?? null } : { live: false };
   }
 
   private rootExists(kind: RootKind, name: string): boolean {
@@ -424,7 +443,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
   }
 
   /** Records a pre-existing manifest found while indexing, with its references. */
-  private async indexManifest(name: string, body: Uint8Array): Promise<void> {
+  private async indexManifest(name: string, body: Uint8Array, etag: string | null): Promise<void> {
     let hashes: string[];
     try {
       hashes = manifestBlobRefs(body);
@@ -440,7 +459,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
       console.warn(JSON.stringify({ message: "pre-existing manifest references missing blobs", name, missing: unknown.length }));
       return;
     }
-    await this.publish("tree", name, body.byteLength, refs);
+    await this.publish("tree", name, body.byteLength, refs, etag);
   }
 
   // ---- collection -------------------------------------------------------------------------
@@ -489,7 +508,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
       const name = object.key.slice(2);
       if (this.rootExists("tree", name)) continue;
       const body = await this.env.BUCKET.get(object.key);
-      if (body) await this.indexManifest(name, new Uint8Array(await body.arrayBuffer()));
+      if (body) await this.indexManifest(name, new Uint8Array(await body.arrayBuffer()), body.etag ?? null);
     }
     if (page.truncated) {
       this.advanceReindex("m", page.cursor);
