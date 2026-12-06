@@ -173,6 +173,18 @@ echo 'export const greeting = "hello from cloudcache";' > node_modules/demo-pkg/
       expect(installD.status, `${installD.stdout}\n${installD.stderr}`).toBe(3);
       expect((await readdir(cacheDir)).filter((e) => e.startsWith("stage"))).toEqual([]);
 
+      // The install succeeds even when it cannot be shared: the cache never fails the build.
+      const repoE = join(dir, "repo-e");
+      await mkdir(repoE, { recursive: true });
+      await writeFile(join(repoE, "pnpm-lock.yaml"), `${lockfileBody}  unshared-pkg@1.0.0: {}\n`);
+      const installE = await runBin(join(shimDir, "pnpm"), ["install", "--frozen-lockfile"], {
+        cwd: repoE,
+        env: { ...baseEnv, PATH: pathWithShims, CLOUDCACHE_TOKEN: "wrong-token" },
+      });
+      expect(installE.status, `${installE.stdout}\n${installE.stderr}`).toBe(0);
+      expect(installE.stderr).toContain("installed, but could not share");
+      expect(await readFile(join(repoE, "node_modules/demo-pkg/index.js"), "utf8")).toContain("hello from cloudcache");
+
       // Cleanly unmount & stop daemon.
       const stopRes = await runBin(CLOUDCACHE_BIN, ["stop"], { env: baseEnv });
       expect(stopRes.status, stopRes.stderr).toBe(0);

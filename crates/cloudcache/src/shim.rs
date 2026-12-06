@@ -95,61 +95,72 @@ pub async fn sync_tree(
     if no_push || !output.is_dir() {
         return Ok(());
     }
-    if !publishable {
-        eprintln!(
-            "cloudcache: not sharing {}: it was not created relocatable (remove it to let cloudcache recreate it)",
-            output.display()
-        );
-        return Ok(());
-    }
-    let grafts = if recipe.workspaces {
-        match workspace::members(&key.key_file)? {
-            Members::Known(members) => workspace::grafts(project_dir, &members),
-            Members::Unknown if workspace::has_member_modules(project_dir)? => {
-                eprintln!(
-                    "cloudcache: not sharing {}: workspace members need a text lockfile (bun.lock, not bun.lockb)",
-                    output.display()
-                );
-                return Ok(());
-            }
-            Members::Unknown => Vec::new(),
+    // The install succeeded: failing to share it only costs the next machine a miss.
+    let shared: Result<()> = async {
+        if !publishable {
+            eprintln!(
+                "cloudcache: not sharing {}: it was not created relocatable (remove it to let cloudcache recreate it)",
+                output.display()
+            );
+            return Ok(());
         }
-    } else {
-        Vec::new()
-    };
-    let cache_dir = cfg
-        .cache_dir
-        .clone()
-        .unwrap_or(Config::default_cache_dir()?);
-    // Each install stages in its own directory: concurrent installs on one machine must not see,
-    // or delete, each other's blobs. It is removed when this returns, pushed or not.
-    fs::create_dir_all(&cache_dir)?;
-    let stage = tempfile::Builder::new()
-        .prefix("stage-")
-        .tempdir_in(&cache_dir)
-        .context("create staging directory")?;
-    let stage_store = stage.path().join("blobs");
-    let manifest_path = stage.path().join(format!("{}.ccfs", key.name));
-    let members = match grafts.len() {
-        0 => String::new(),
-        1 => " and 1 workspace member".to_owned(),
-        n => format!(" and {n} workspace members"),
-    };
-    eprintln!(
-        "cloudcache: packing + pushing {}{members} as {}...",
-        output.display(),
-        key.name
-    );
-    ingest_dir_with_grafts(&output, &grafts, &stage_store, &manifest_path, true, true)?;
-    push_manifest(
-        &manifest_path,
-        &stage_store,
-        &remote_url,
-        &auth,
-        Some(&key.name),
-        64,
-    )
-    .await?;
+        let grafts = if recipe.workspaces {
+            match workspace::members(&key.key_file)? {
+                Members::Known(members) => workspace::grafts(project_dir, &members),
+                Members::Unknown if workspace::has_member_modules(project_dir)? => {
+                    eprintln!(
+                        "cloudcache: not sharing {}: workspace members need a text lockfile (bun.lock, not bun.lockb)",
+                        output.display()
+                    );
+                    return Ok(());
+                }
+                Members::Unknown => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let cache_dir = cfg
+            .cache_dir
+            .clone()
+            .unwrap_or(Config::default_cache_dir()?);
+        // Each install stages in its own directory: concurrent installs on one machine must not see,
+        // or delete, each other's blobs. It is removed when this returns, pushed or not.
+        fs::create_dir_all(&cache_dir)?;
+        let stage = tempfile::Builder::new()
+            .prefix("stage-")
+            .tempdir_in(&cache_dir)
+            .context("create staging directory")?;
+        let stage_store = stage.path().join("blobs");
+        let manifest_path = stage.path().join(format!("{}.ccfs", key.name));
+        let members = match grafts.len() {
+            0 => String::new(),
+            1 => " and 1 workspace member".to_owned(),
+            n => format!(" and {n} workspace members"),
+        };
+        eprintln!(
+            "cloudcache: packing + pushing {}{members} as {}...",
+            output.display(),
+            key.name
+        );
+        ingest_dir_with_grafts(&output, &grafts, &stage_store, &manifest_path, true, true)?;
+        push_manifest(
+            &manifest_path,
+            &stage_store,
+            &remote_url,
+            &auth,
+            Some(&key.name),
+            64,
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = shared {
+        eprintln!(
+            "cloudcache: installed, but could not share {}: {e:#}",
+            key.name
+        );
+    }
     Ok(())
 }
 

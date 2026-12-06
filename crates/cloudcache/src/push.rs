@@ -13,6 +13,8 @@ use crate::manifest::{BlobHash, EntryKind, Manifest, blob_path};
 
 const MULTIPART_THRESHOLD: u64 = 32 * 1024 * 1024;
 const PART_SIZE: usize = 32 * 1024 * 1024;
+/// Publishing a manifest is retried this many times when blobs are collected under it.
+const PUBLISH_ATTEMPTS: u32 = 3;
 
 #[derive(Deserialize)]
 struct HasResp {
@@ -68,7 +70,41 @@ pub async fn push_manifest(
     }
 
     let http = build_http_client(concurrency, auth)?;
+    upload_missing(&http, &remote, store_dir, &blobs, concurrency).await?;
 
+    // Publish the manifest itself if named. A 409 means blobs it references were collected
+    // after the has-check confirmed them (RFD0003): check and upload again, then republish.
+    if let Some(name) = manifest_name {
+        let bytes = tokio::fs::read(manifest_path).await?;
+        let url = format!("{remote}/m/{name}");
+        for attempt in 1..=PUBLISH_ATTEMPTS {
+            let resp = http.put(&url).body(bytes.clone()).send().await?;
+            if resp.status().is_success() {
+                break;
+            }
+            if resp.status() != reqwest::StatusCode::CONFLICT || attempt == PUBLISH_ATTEMPTS {
+                bail!("PUT {url} returned {}", resp.status());
+            }
+            eprintln!("PUT {url}: blobs were collected meanwhile, uploading them again");
+            upload_missing(&http, &remote, store_dir, &blobs, concurrency).await?;
+        }
+        eprintln!("uploaded manifest -> {url}");
+    }
+
+    eprintln!("push complete in {:.2}s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Asks the remote which of `blobs` it is missing and uploads those.
+async fn upload_missing(
+    http: &reqwest::Client,
+    remote: &str,
+    store_dir: &Path,
+    blobs: &[(BlobHash, u64)],
+    concurrency: usize,
+) -> Result<()> {
+    let t0 = Instant::now();
+    let remote = remote.to_owned();
     // 1. Check which blobs are missing on remote in batches of 150.
     let mut missing_set: HashSet<BlobHash> = HashSet::new();
     let sem_has = Arc::new(Semaphore::new(16));
@@ -79,7 +115,7 @@ pub async fn push_manifest(
         let url = format!("{remote}/has");
         let sem = sem_has.clone();
         has_handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.unwrap();
+            let _permit = sem.acquire().await?;
             let resp = client.post(&url).json(&hashes).send().await?;
             if !resp.status().is_success() {
                 bail!("POST {url} returned {}", resp.status());
@@ -125,7 +161,7 @@ pub async fn push_manifest(
         let done_count = done_count.clone();
         let done_bytes = done_bytes.clone();
         handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.unwrap();
+            let _permit = sem.acquire().await?;
             let path = blob_path(&store_dir, &hash);
             upload_one(&client, &remote, hash, size, &path).await?;
             let c = done_count.fetch_add(1, Ordering::Relaxed) + 1;
@@ -143,19 +179,6 @@ pub async fn push_manifest(
     for h in handles {
         h.await??;
     }
-
-    // 3. Upload the manifest itself if named.
-    if let Some(name) = manifest_name {
-        let bytes = tokio::fs::read(manifest_path).await?;
-        let url = format!("{remote}/m/{name}");
-        let resp = http.put(&url).body(bytes).send().await?;
-        if !resp.status().is_success() {
-            bail!("PUT {url} returned {}", resp.status());
-        }
-        eprintln!("uploaded manifest -> {url}");
-    }
-
-    eprintln!("push complete in {:.2}s", t0.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -264,4 +287,116 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::service::service_fn;
+    use hyper::{Method, Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use parking_lot::Mutex;
+    use tokio::net::TcpListener;
+
+    use super::push_manifest;
+    use crate::blob_store::HttpAuth;
+    use crate::manifest::ingest_dir;
+
+    /// A remote whose first has-check claims every blob present, and whose first publish then
+    /// finds them collected: what a collection between the two looks like to a client.
+    #[derive(Default)]
+    struct Remote {
+        has_checks: u32,
+        publishes: u32,
+        stored: HashSet<String>,
+    }
+
+    async fn handle(req: Request<Incoming>, remote: Arc<Mutex<Remote>>) -> Response<Full<Bytes>> {
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+        let body = req
+            .into_body()
+            .collect()
+            .await
+            .map(|b| b.to_bytes())
+            .unwrap_or_default();
+        let mut r = remote.lock();
+        let (status, reply) = match (method, path.as_str()) {
+            (Method::POST, "/has") => {
+                r.has_checks += 1;
+                let asked: Vec<String> = serde_json::from_slice(&body).unwrap_or_default();
+                let missing: Vec<&String> = if r.has_checks == 1 {
+                    Vec::new()
+                } else {
+                    asked.iter().filter(|h| !r.stored.contains(*h)).collect()
+                };
+                (
+                    StatusCode::OK,
+                    serde_json::json!({ "missing": missing }).to_string(),
+                )
+            }
+            (Method::PUT, p) if p.starts_with("/b/") => {
+                r.stored.insert(p["/b/".len()..].to_owned());
+                (StatusCode::OK, String::new())
+            }
+            (Method::PUT, p) if p.starts_with("/m/") => {
+                r.publishes += 1;
+                if r.stored.is_empty() {
+                    (StatusCode::CONFLICT, String::new())
+                } else {
+                    (StatusCode::OK, String::new())
+                }
+            }
+            _ => (StatusCode::NOT_FOUND, String::new()),
+        };
+        let mut resp = Response::new(Full::new(Bytes::from(reply)));
+        *resp.status_mut() = status;
+        resp
+    }
+
+    #[tokio::test]
+    async fn a_publish_that_finds_blobs_collected_uploads_them_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("pkg")).unwrap();
+        std::fs::write(src.join("pkg/index.js"), "export const x = 1;\n").unwrap();
+        let store = dir.path().join("store");
+        let manifest = dir.path().join("tree.ccfs");
+        ingest_dir(&src, &store, &manifest, true, true).unwrap();
+
+        let remote = Arc::new(Mutex::new(Remote::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = remote.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let r = served.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| {
+                        let r = r.clone();
+                        async move { Ok::<_, std::convert::Infallible>(handle(req, r).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let auth = HttpAuth::default();
+        push_manifest(&manifest, &store, &url, &auth, Some("pnpm-tree"), 4)
+            .await
+            .unwrap();
+        let r = remote.lock();
+        assert_eq!(r.publishes, 2, "the 409 is retried once");
+        assert_eq!(r.has_checks, 2, "the retry checks the blobs again");
+        assert!(
+            !r.stored.is_empty(),
+            "the collected blobs are uploaded again"
+        );
+    }
 }
