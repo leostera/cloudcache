@@ -123,6 +123,7 @@ impl CloudCacheFuse {
                 children.insert(e.name.clone(), e.id);
             }
         }
+        // SAFETY: getuid and getgid take no arguments, touch no memory, and always succeed.
         let (uid, gid) = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
         Ok(Self {
             tree: RwLock::new(FuseTree {

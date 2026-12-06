@@ -1,5 +1,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -120,10 +121,15 @@ pub async fn sync_tree(
         .cache_dir
         .clone()
         .unwrap_or(Config::default_cache_dir()?);
-    let stage_store = cache_dir.join("stage-blobs");
-    let manifest_path = cache_dir
-        .join("manifests")
-        .join(format!("{}.ccfs", key.name));
+    // Each install stages in its own directory: concurrent installs on one machine must not see,
+    // or delete, each other's blobs. It is removed when this returns, pushed or not.
+    fs::create_dir_all(&cache_dir)?;
+    let stage = tempfile::Builder::new()
+        .prefix("stage-")
+        .tempdir_in(&cache_dir)
+        .context("create staging directory")?;
+    let stage_store = stage.path().join("blobs");
+    let manifest_path = stage.path().join(format!("{}.ccfs", key.name));
     let members = match grafts.len() {
         0 => String::new(),
         1 => " and 1 workspace member".to_owned(),
@@ -144,7 +150,6 @@ pub async fn sync_tree(
         64,
     )
     .await?;
-    let _ = fs::remove_dir_all(&stage_store);
     Ok(())
 }
 
@@ -211,16 +216,38 @@ fn restore_members(recipe: &Recipe, project_dir: &Path, output: &Path) -> Result
     Ok(())
 }
 
+/// The real tool failed: the shim exits with its status, as if it had run alone.
+#[derive(Debug)]
+pub struct ToolFailed {
+    /// The tool's exit code, or 128 plus the signal that killed it, as a shell reports it.
+    pub code: u8,
+}
+
+impl std::fmt::Display for ToolFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the real tool exited with status {}", self.code)
+    }
+}
+
+impl std::error::Error for ToolFailed {}
+
 fn run_real(real_bin: &Path, cwd: &Path, args: &[String]) -> Result<()> {
     let status = Command::new(real_bin)
         .args(args)
         .current_dir(cwd)
         .status()
         .with_context(|| format!("run {}", real_bin.display()))?;
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+    if status.success() {
+        return Ok(());
     }
-    Ok(())
+    let code = status
+        .code()
+        .or_else(|| status.signal().map(|s| 128 + s))
+        .unwrap_or(1);
+    Err(ToolFailed {
+        code: u8::try_from(code).unwrap_or(1),
+    }
+    .into())
 }
 
 /// Install a transparent POSIX shim for every recipe, plus the `cargo` shim, into `shim_dir`.

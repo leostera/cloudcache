@@ -664,19 +664,17 @@ impl Manifest {
     }
 
     pub fn read_from_file(path: &Path) -> Result<Self> {
-        let mut file =
-            File::open(path).with_context(|| format!("open manifest {}", path.display()))?;
-        let mut peek = [0u8; 4];
-        file.read_exact(&mut peek)?;
-        drop(file);
+        let bytes = fs::read(path).with_context(|| format!("open manifest {}", path.display()))?;
+        Self::from_bytes(&bytes)
+    }
 
-        let file = File::open(path)?;
-        if peek == ZSTD_MAGIC {
-            let mut dec = zstd::Decoder::new(BufReader::new(file))?;
+    /// Decodes a manifest as stored on disk or served by the remote (raw or zstd-compressed).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.starts_with(&ZSTD_MAGIC) {
+            let mut dec = zstd::Decoder::new(bytes)?;
             Self::read_raw(&mut dec)
         } else {
-            let mut r = BufReader::new(file);
-            Self::read_raw(&mut r)
+            Self::read_raw(&mut &bytes[..])
         }
     }
 

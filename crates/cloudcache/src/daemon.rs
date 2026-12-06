@@ -383,11 +383,7 @@ async fn handle_mount(
         let remote_url = remote
             .as_deref()
             .context("cannot fetch remote manifest without `remote` configured")?;
-        let dest = cache_dir.join("manifests").join(format!("{name}.ccfs"));
-        if !dest.exists() {
-            fetch_remote_manifest(remote_url, &auth, name, &dest).await?;
-        }
-        Manifest::read_from_file(&dest)?
+        fetch_remote_manifest(remote_url, &auth, name).await?
     } else if let Some(p) = &manifest_path {
         Manifest::read_from_file(p)?
     } else {

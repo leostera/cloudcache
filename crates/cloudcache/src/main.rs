@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -218,8 +219,21 @@ fn resolve_auth(cfg: &Config) -> HttpAuth {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => match e.downcast_ref::<shim::ToolFailed>() {
+            // A shim's real tool failed and already reported why: exit with its status.
+            Some(failed) => ExitCode::from(failed.code),
+            None => {
+                eprintln!("Error: {e:?}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Config { cmd } => match cmd {
             ConfigCmd::Set {
@@ -500,12 +514,7 @@ async fn main() -> Result<()> {
                     let remote_url = remote
                         .as_deref()
                         .context("--manifest-name requires --remote or config `remote`")?;
-                    let cached_manifest = cache.join("manifests").join(format!("{name}.ccfs"));
-                    if !cached_manifest.exists() {
-                        push::fetch_remote_manifest(remote_url, &auth, name, &cached_manifest)
-                            .await?;
-                    }
-                    Manifest::read_from_file(&cached_manifest)?
+                    push::fetch_remote_manifest(remote_url, &auth, name).await?
                 }
                 (None, None) => Manifest::empty_root(),
             };

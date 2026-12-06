@@ -235,12 +235,13 @@ pub async fn remote_manifest_exists(remote_url: &str, auth: &HttpAuth, name: &st
     }
 }
 
+/// Fetches the remote's current version of a named tree. Never cached locally: a name can be
+/// republished with other contents, and only the version the remote serves has its blobs kept.
 pub async fn fetch_remote_manifest(
     remote_url: &str,
     auth: &HttpAuth,
     name: &str,
-    dest: &Path,
-) -> Result<()> {
+) -> Result<Manifest> {
     let remote = remote_url.trim_end_matches('/');
     let url = format!("{remote}/m/{name}");
     let http = build_http_client(4, auth)?;
@@ -249,11 +250,7 @@ pub async fn fetch_remote_manifest(
         bail!("GET {url} returned {}", resp.status());
     }
     let bytes = resp.bytes().await?;
-    if let Some(p) = dest.parent() {
-        tokio::fs::create_dir_all(p).await?;
-    }
-    tokio::fs::write(dest, &bytes).await?;
-    Ok(())
+    Manifest::from_bytes(&bytes).with_context(|| format!("decode manifest {name}"))
 }
 
 fn url_encode(s: &str) -> String {

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -71,6 +71,7 @@ describe("cloudcache background daemon + lockfile-keyed shims", () => {
         fakePnpm,
         `#!/bin/sh
 echo "ran:$PWD:$*" >> "${fakeInvocations}"
+if [ -n "$FAKE_PNPM_FAIL" ]; then exit "$FAKE_PNPM_FAIL"; fi
 mkdir -p node_modules/demo-pkg
 echo 'export const greeting = "hello from cloudcache";' > node_modules/demo-pkg/index.js
 `,
@@ -137,6 +138,44 @@ echo 'export const greeting = "hello from cloudcache";' > node_modules/demo-pkg/
       expect(status.mounts[0].mountpoint).toContain("repo-b/node_modules");
       expect(status.mounts[0].unique_files_read).toBeGreaterThanOrEqual(1);
       expect(status.stats.remote_fetches).toBeGreaterThanOrEqual(1);
+
+      // The tree is republished under the same name with other contents (a racing publisher won).
+      // A new mount serves the remote's current version, never a manifest cached on this machine.
+      const treeName = ((await (await fetch(`${apiUrl}/stats`, { headers: { authorization: `Bearer ${TEST_TOKEN}` } })).json()) as {
+        trees: { name: string }[];
+      }).trees[0]?.name;
+      expect(treeName).toBeDefined();
+      const republished = join(dir, "republished");
+      await mkdir(join(republished, "demo-pkg"), { recursive: true });
+      await writeFile(join(republished, "demo-pkg/index.js"), 'export const greeting = "republished";\n');
+      const ingest = await runBin(CLOUDCACHE_BIN, ["ingest", republished, "--store", join(dir, "republished-store"), "--manifest", join(dir, "republished.ccfs")], { env: baseEnv });
+      expect(ingest.status, ingest.stderr).toBe(0);
+      const pushed = await runBin(
+        CLOUDCACHE_BIN,
+        ["push", "--manifest", join(dir, "republished.ccfs"), "--store", join(dir, "republished-store"), "--remote", apiUrl, "--name", String(treeName)],
+        { env: { ...baseEnv, CLOUDCACHE_TOKEN: TEST_TOKEN } },
+      );
+      expect(pushed.status, pushed.stderr).toBe(0);
+      const repoC = join(dir, "repo-c");
+      await mkdir(repoC, { recursive: true });
+      await writeFile(join(repoC, "pnpm-lock.yaml"), lockfileBody);
+      const installC = await runBin(join(shimDir, "pnpm"), ["install", "--frozen-lockfile"], {
+        cwd: repoC,
+        env: { ...baseEnv, PATH: pathWithShims },
+      });
+      expect(installC.status, `${installC.stdout}\n${installC.stderr}`).toBe(0);
+      expect(await readFile(join(repoC, "node_modules/demo-pkg/index.js"), "utf8")).toBe('export const greeting = "republished";\n');
+
+      // A failing install exits with the tool's own status, and leaves no staging behind.
+      const repoD = join(dir, "repo-d");
+      await mkdir(repoD, { recursive: true });
+      await writeFile(join(repoD, "pnpm-lock.yaml"), `${lockfileBody}  other-pkg@1.0.0: {}\n`);
+      const installD = await runBin(join(shimDir, "pnpm"), ["install", "--frozen-lockfile"], {
+        cwd: repoD,
+        env: { ...baseEnv, PATH: pathWithShims, FAKE_PNPM_FAIL: "3" },
+      });
+      expect(installD.status, `${installD.stdout}\n${installD.stderr}`).toBe(3);
+      expect((await readdir(cacheDir)).filter((e) => e.startsWith("stage"))).toEqual([]);
 
       // Cleanly unmount & stop daemon.
       const stopRes = await runBin(CLOUDCACHE_BIN, ["stop"], { env: baseEnv });
