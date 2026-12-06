@@ -274,6 +274,24 @@ impl<'a> Remote<'a> {
         }
     }
 
+    /// Uploads a tree's missing blobs from `store_dir` and publishes its manifest as `name`.
+    pub async fn push_manifest(
+        &self,
+        manifest_path: &Path,
+        store_dir: &Path,
+        name: &str,
+    ) -> Result<()> {
+        push_manifest(
+            manifest_path,
+            store_dir,
+            self.url,
+            self.auth,
+            Some(name),
+            64,
+        )
+        .await
+    }
+
     fn manifest_url(&self, name: &str) -> String {
         format!("{}/m/{name}", self.url)
     }

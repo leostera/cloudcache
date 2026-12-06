@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use crate::blob_store::HttpAuth;
 use crate::config::Config;
 use crate::daemon::{DaemonReq, ensure_daemon_running, send_request};
-use crate::manifest::{IngestOptions, ingest_dir_with_grafts};
-use crate::push::{Remote, push_manifest};
+use crate::manifest::{Graft, IngestOptions, ingest_dir_with_grafts};
+use crate::push::Remote;
 use crate::recipes::{self, CacheKey, RECIPES, Recipe};
 use crate::workspace::{self, Members};
 
@@ -103,79 +103,99 @@ pub async fn sync_tree(
     if sharing == Sharing::Off || !output.is_dir() {
         return Ok(());
     }
-    // The install succeeded: failing to share it only costs the next machine a miss.
-    let shared: Result<()> = async {
-        if !publishable {
-            eprintln!(
-                "cloudcache: not sharing {}: it was not created relocatable (remove it to let cloudcache recreate it)",
-                output.display()
-            );
-            return Ok(());
-        }
-        let grafts = if recipe.workspaces {
-            match workspace::members(&key.key_file)? {
-                Members::Known(members) => workspace::grafts(project_dir, &members),
-                Members::Unknown if workspace::has_member_modules(project_dir)? => {
-                    eprintln!(
-                        "cloudcache: not sharing {}: workspace members need a text lockfile (bun.lock, not bun.lockb)",
-                        output.display()
-                    );
-                    return Ok(());
-                }
-                Members::Unknown => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
-        let cache_dir = cfg
-            .cache_dir
-            .clone()
-            .unwrap_or(Config::default_cache_dir()?);
-        // Each install stages in its own directory: concurrent installs on one machine must not see,
-        // or delete, each other's blobs. It is removed when this returns, pushed or not.
-        fs::create_dir_all(&cache_dir)?;
-        let stage = tempfile::Builder::new()
-            .prefix("stage-")
-            .tempdir_in(&cache_dir)
-            .context("create staging directory")?;
-        let stage_store = stage.path().join("blobs");
-        let manifest_path = stage.path().join(format!("{}.ccfs", key.name));
-        let members = match grafts.len() {
-            0 => String::new(),
-            1 => " and 1 workspace member".to_owned(),
-            n => format!(" and {n} workspace members"),
-        };
+    if !publishable {
         eprintln!(
-            "cloudcache: packing + pushing {}{members} as {}...",
-            output.display(),
-            key.name
+            "cloudcache: not sharing {}: it was not created relocatable (remove it to let cloudcache recreate it)",
+            output.display()
         );
-        ingest_dir_with_grafts(
-            &output,
-            &grafts,
-            &stage_store,
-            &manifest_path,
-            IngestOptions::DEFAULT,
-        )?;
-        push_manifest(
-            &manifest_path,
-            &stage_store,
-            &remote_url,
-            &auth,
-            Some(&key.name),
-            64,
-        )
-        .await?;
-        Ok(())
+        return Ok(());
     }
-    .await;
-    if let Err(e) = shared {
+    let miss = Miss {
+        recipe,
+        project_dir,
+        key: &key,
+        output: &output,
+        cfg: &cfg,
+        remote: Remote::new(&remote_url, &auth),
+    };
+    // The install succeeded: failing to share it only costs the next machine a miss.
+    if let Err(e) = share_output(&miss).await {
         eprintln!(
             "cloudcache: installed, but could not share {}: {e:#}",
             key.name
         );
     }
     Ok(())
+}
+
+/// A miss that installed `output` and may share it.
+struct Miss<'a> {
+    recipe: &'static Recipe,
+    project_dir: &'a Path,
+    key: &'a CacheKey,
+    output: &'a Path,
+    cfg: &'a Config,
+    remote: Remote<'a>,
+}
+
+/// Packs the installed tree (with its workspace members) and publishes it under the key's name.
+async fn share_output(miss: &Miss<'_>) -> Result<()> {
+    let Some(grafts) = workspace_grafts(miss)? else {
+        return Ok(());
+    };
+    let cache_dir = miss
+        .cfg
+        .cache_dir
+        .clone()
+        .unwrap_or(Config::default_cache_dir()?);
+    // Each install stages in its own directory: concurrent installs on one machine must not see,
+    // or delete, each other's blobs. It is removed when this returns, pushed or not.
+    fs::create_dir_all(&cache_dir)?;
+    let stage = tempfile::Builder::new()
+        .prefix("stage-")
+        .tempdir_in(&cache_dir)
+        .context("create staging directory")?;
+    let stage_store = stage.path().join("blobs");
+    let manifest_path = stage.path().join(format!("{}.ccfs", miss.key.name));
+    let members = match grafts.len() {
+        0 => String::new(),
+        1 => " and 1 workspace member".to_owned(),
+        n => format!(" and {n} workspace members"),
+    };
+    eprintln!(
+        "cloudcache: packing + pushing {}{members} as {}...",
+        miss.output.display(),
+        miss.key.name
+    );
+    ingest_dir_with_grafts(
+        miss.output,
+        &grafts,
+        &stage_store,
+        &manifest_path,
+        IngestOptions::DEFAULT,
+    )?;
+    miss.remote
+        .push_manifest(&manifest_path, &stage_store, &miss.key.name)
+        .await
+}
+
+/// The workspace members' `node_modules` to graft into the tree, or `None` when the tree must not
+/// be shared because its members cannot be found from the lockfile.
+fn workspace_grafts(miss: &Miss<'_>) -> Result<Option<Vec<Graft>>> {
+    if !miss.recipe.workspaces {
+        return Ok(Some(Vec::new()));
+    }
+    match workspace::members(&miss.key.key_file)? {
+        Members::Known(members) => Ok(Some(workspace::grafts(miss.project_dir, &members))),
+        Members::Unknown if workspace::has_member_modules(miss.project_dir)? => {
+            eprintln!(
+                "cloudcache: not sharing {}: workspace members need a text lockfile (bun.lock, not bun.lockb)",
+                miss.output.display()
+            );
+            Ok(None)
+        }
+        Members::Unknown => Ok(Some(Vec::new())),
+    }
 }
 
 /// Mounts a hit through the daemon and runs the recipe's fixup; unmounts again if it fails.

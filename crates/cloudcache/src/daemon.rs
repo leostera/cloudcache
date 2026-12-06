@@ -180,18 +180,39 @@ impl DaemonState {
 
 pub async fn run_daemon() -> Result<()> {
     let sock = socket_path()?;
+    claim_socket(&sock).await?;
+    let state = Arc::new(Mutex::new(load_state()?));
+    let listener = UnixListener::bind(&sock)
+        .with_context(|| format!("bind daemon socket {}", sock.display()))?;
+    eprintln!(
+        "cloudcache daemon listening on {} (pid {})",
+        sock.display(),
+        std::process::id()
+    );
+
+    let leases = spawn_lease_refresher(state.clone());
+    accept_until_shutdown(&listener, &state).await;
+    leases.abort();
+    state.lock().await.unmount_all();
+    let _ = std::fs::remove_file(&sock);
+    Ok(())
+}
+
+/// Makes the socket path ours: fails if a live daemon answers on it, clears a stale one.
+async fn claim_socket(sock: &Path) -> Result<()> {
     if let Some(p) = sock.parent() {
         std::fs::create_dir_all(p)?;
     }
-
-    // If another live daemon is already bound, bail cleanly instead of clobbering it.
     if sock.exists() {
-        if send_request(&sock, &DaemonReq::Ping).await.is_ok() {
+        if send_request(sock, &DaemonReq::Ping).await.is_ok() {
             bail!("cloudcache daemon already running at {}", sock.display());
         }
-        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_file(sock);
     }
+    Ok(())
+}
 
+fn load_state() -> Result<DaemonState> {
     let cfg = Config::load()?;
     let cache_dir = cfg
         .cache_dir
@@ -208,50 +229,43 @@ pub async fn run_daemon() -> Result<()> {
         cfg.remote.clone(),
         &auth,
     )?);
-
-    let state = Arc::new(Mutex::new(DaemonState {
-        remote: cfg.remote.clone(),
+    Ok(DaemonState {
+        remote: cfg.remote,
         auth,
         cache_dir,
         max_bytes,
         blobs,
         mounts: BTreeMap::new(),
         next_mount_id: 1,
-    }));
+    })
+}
 
-    let listener = UnixListener::bind(&sock)
-        .with_context(|| format!("bind daemon socket {}", sock.display()))?;
-    eprintln!(
-        "cloudcache daemon listening on {} (pid {})",
-        sock.display(),
-        std::process::id()
-    );
-
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-
-    let lease_state = state.clone();
+/// Looks every mounted remote tree up each lease interval, so retention keeps it (RFD0003).
+fn spawn_lease_refresher(state: Arc<Mutex<DaemonState>>) -> tokio::task::JoinHandle<()> {
     let period = lease_interval();
-    let leases = tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             ticks.tick().await;
-            refresh_leases(&lease_state).await;
+            refresh_leases(&state).await;
         }
-    });
+    })
+}
 
+/// Serves clients until Ctrl-C or a `stop` request.
+async fn accept_until_shutdown(listener: &UnixListener, state: &Arc<Mutex<DaemonState>>) {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                break;
-            }
+            _ = tokio::signal::ctrl_c() => break,
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _) = match accepted {
-                    Ok(v) => v,
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
                     Err(e) => {
                         eprintln!("daemon accept error: {e}");
                         continue;
@@ -267,14 +281,6 @@ pub async fn run_daemon() -> Result<()> {
             }
         }
     }
-
-    leases.abort();
-    {
-        let mut guard = state.lock().await;
-        guard.unmount_all();
-    }
-    let _ = std::fs::remove_file(&sock);
-    Ok(())
 }
 
 async fn handle_client(
@@ -288,91 +294,90 @@ async fn handle_client(
     if reader.read_line(&mut line).await? == 0 {
         return Ok(());
     }
-    let req: DaemonReq = match serde_json::from_str(&line) {
-        Ok(r) => r,
-        Err(e) => {
-            let resp = DaemonResp::Err {
-                error: format!("invalid request: {e}"),
-            };
-            write_resp(&mut write_half, &resp).await?;
-            return Ok(());
-        }
-    };
-
-    let resp = match req {
-        DaemonReq::Ping => DaemonResp::Pong {
-            pid: std::process::id(),
+    let resp = match serde_json::from_str::<DaemonReq>(&line) {
+        Ok(req) => respond(req, &state, &shutdown_tx).await,
+        Err(e) => DaemonResp::Err {
+            error: format!("invalid request: {e}"),
         },
+    };
+    write_resp(&mut write_half, &resp).await
+}
+
+/// The daemon's answer to one request.
+async fn respond(
+    req: DaemonReq,
+    state: &Arc<Mutex<DaemonState>>,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+) -> DaemonResp {
+    let answered = match req {
+        DaemonReq::Ping => {
+            return DaemonResp::Pong {
+                pid: std::process::id(),
+            };
+        }
         DaemonReq::Mount {
             manifest_path,
             manifest_name,
             mountpoint,
-        } => match handle_mount(&state, manifest_path, manifest_name, mountpoint).await {
-            Ok(msg) => DaemonResp::Ok { message: msg },
-            Err(e) => DaemonResp::Err {
-                error: format!("{e:#}"),
-            },
-        },
-        DaemonReq::Unmount { mountpoint } => {
-            let canonical = normalize_path(&mountpoint);
-            let mut guard = state.lock().await;
-            if let Some(active) = guard.mounts.remove(&canonical) {
-                match active.tree.unmount() {
-                    Ok(()) => DaemonResp::Ok {
-                        message: format!("unmounted {}", canonical.display()),
-                    },
-                    Err(e) => DaemonResp::Err {
-                        error: format!("unmount failed: {e:#}"),
-                    },
-                }
-            } else {
-                DaemonResp::Err {
-                    error: format!("not mounted by daemon: {}", canonical.display()),
-                }
-            }
-        }
+        } => handle_mount(state, manifest_path, manifest_name, mountpoint).await,
+        DaemonReq::Unmount { mountpoint } => handle_unmount(state, &mountpoint).await,
         DaemonReq::Status => {
-            let guard = state.lock().await;
-            let mounts = guard
-                .mounts
-                .iter()
-                .map(|(mp, active)| {
-                    let s: FsStatsSnapshot = active.tree.stats();
-                    MountStatus {
-                        mountpoint: mp.clone(),
-                        label: active.label.clone(),
-                        reads: s.reads,
-                        unique_files_read: s.unique_files_read,
-                        total_files_in_tree: s.total_files_in_tree,
-                        logical_tree_bytes: s.logical_tree_bytes,
-                    }
-                })
-                .collect();
-            DaemonResp::Status {
-                data: DaemonStatus {
-                    pid: std::process::id(),
-                    remote: guard.remote.clone(),
-                    cache_dir: guard.cache_dir.clone(),
-                    local_bytes: guard.blobs.local_bytes(),
-                    max_bytes: guard.max_bytes,
-                    local_blobs: guard.blobs.local_blob_count(),
-                    stats: guard.blobs.stats.snapshot().into(),
-                    mounts,
-                },
-            }
+            return DaemonResp::Status {
+                data: status(&*state.lock().await),
+            };
         }
         DaemonReq::Stop => {
-            let mut guard = state.lock().await;
-            guard.unmount_all();
+            state.lock().await.unmount_all();
             let _ = shutdown_tx.send(true);
-            DaemonResp::Ok {
-                message: "daemon stopping".to_owned(),
-            }
+            Ok("daemon stopping".to_owned())
         }
     };
+    match answered {
+        Ok(message) => DaemonResp::Ok { message },
+        Err(e) => DaemonResp::Err {
+            error: format!("{e:#}"),
+        },
+    }
+}
 
-    write_resp(&mut write_half, &resp).await?;
-    Ok(())
+async fn handle_unmount(state: &Arc<Mutex<DaemonState>>, mountpoint: &Path) -> Result<String> {
+    let canonical = normalize_path(mountpoint);
+    let active = state
+        .lock()
+        .await
+        .mounts
+        .remove(&canonical)
+        .with_context(|| format!("not mounted by daemon: {}", canonical.display()))?;
+    active.tree.unmount().context("unmount failed")?;
+    Ok(format!("unmounted {}", canonical.display()))
+}
+
+fn status(state: &DaemonState) -> DaemonStatus {
+    let mounts = state
+        .mounts
+        .iter()
+        .map(|(mp, active)| {
+            let s: FsStatsSnapshot = active.tree.stats();
+            MountStatus {
+                mountpoint: mp.clone(),
+                label: active.label.clone(),
+                reads: s.reads,
+                unique_files_read: s.unique_files_read,
+                total_files_in_tree: s.total_files_in_tree,
+                logical_tree_bytes: s.logical_tree_bytes,
+            }
+        })
+        .collect();
+    DaemonStatus {
+        pid: std::process::id(),
+        remote: state.remote.clone(),
+        cache_dir: state.cache_dir.clone(),
+        local_bytes: state.blobs.local_bytes(),
+        max_bytes: state.max_bytes,
+        local_blobs: state.blobs.local_blob_count(),
+        stats: state.blobs.stats.snapshot().into(),
+        mounts,
+    }
 }
 
 async fn handle_mount(

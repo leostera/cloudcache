@@ -92,20 +92,7 @@ enum Cmd {
         fix: bool,
     },
     /// Lockfile-keyed install sync: mounts a prebuilt tree (node_modules, .venv) on hit, or installs + pushes on miss.
-    Sync {
-        /// Tool recipe: "pnpm", "bun", "npm", or "uv".
-        #[arg(long)]
-        tool: String,
-        /// Project directory (default: current working directory).
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        /// Do not push the newly installed tree to the remote on a miss.
-        #[arg(long, default_value_t = false)]
-        no_push: bool,
-        /// Arguments passed through to the underlying package manager on miss.
-        #[arg(last = true)]
-        args: Vec<String>,
-    },
+    Sync(SyncArgs),
     /// Manage transparent PATH shims for pnpm, bun, npm, uv, and cargo.
     Shim {
         #[command(subcommand)]
@@ -129,6 +116,22 @@ enum Cmd {
     },
     /// Mount a manifest (or empty tree) at <mountpoint> and run a command, then unmount and report stats.
     Run(RunArgs),
+}
+
+#[derive(Args)]
+struct SyncArgs {
+    /// Tool recipe: "pnpm", "bun", "npm", or "uv".
+    #[arg(long)]
+    tool: String,
+    /// Project directory (default: current working directory).
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Do not push the newly installed tree to the remote on a miss.
+    #[arg(long, default_value_t = false)]
+    no_push: bool,
+    /// Arguments passed through to the underlying package manager on miss.
+    #[arg(last = true)]
+    args: Vec<String>,
 }
 
 #[derive(Args)]
@@ -294,42 +297,10 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Doctor { fix } => cloudcache::daemon::doctor(fix),
-        Cmd::Sync {
-            tool,
-            dir,
-            no_push,
-            args,
-        } => {
-            let project_dir = match dir {
-                Some(d) => d,
-                None => std::env::current_dir()?,
-            };
-            let real_args = if args.is_empty() {
-                vec!["install".to_owned()]
-            } else {
-                args
-            };
-            let sharing = if no_push {
-                shim::Sharing::Off
-            } else {
-                shim::Sharing::Push
-            };
-            shim::sync_tree(&tool, &project_dir, &real_args, sharing).await
-        }
+        Cmd::Sync(args) => sync(args).await,
         Cmd::Shim {
             cmd: ShimCmd::Install { dir },
-        } => {
-            let shim_dir = match dir {
-                Some(d) => d,
-                None => shim::default_shim_dir()?,
-            };
-            for p in &shim::install_shims(&shim_dir)? {
-                println!("installed shim: {}", p.display());
-            }
-            println!("\nAdd to your shell profile (~/.zshrc or ~/.bashrc):");
-            println!("  export PATH=\"{}:$PATH\"", shim_dir.display());
-            Ok(())
-        }
+        } => install_shims(dir),
         Cmd::Ingest(args) => ingest(&args),
         Cmd::Push(args) => push_tree(args).await,
         Cmd::MockRemote {
@@ -339,6 +310,37 @@ async fn run(cli: Cli) -> Result<()> {
         } => mock_remote::run_mock_remote(store, listen, latency_ms).await,
         Cmd::Run(args) => run_mounted(args).await,
     }
+}
+
+async fn sync(args: SyncArgs) -> Result<()> {
+    let project_dir = match args.dir {
+        Some(d) => d,
+        None => std::env::current_dir()?,
+    };
+    let real_args = if args.args.is_empty() {
+        vec!["install".to_owned()]
+    } else {
+        args.args
+    };
+    let sharing = if args.no_push {
+        shim::Sharing::Off
+    } else {
+        shim::Sharing::Push
+    };
+    shim::sync_tree(&args.tool, &project_dir, &real_args, sharing).await
+}
+
+fn install_shims(dir: Option<PathBuf>) -> Result<()> {
+    let shim_dir = match dir {
+        Some(d) => d,
+        None => shim::default_shim_dir()?,
+    };
+    for p in &shim::install_shims(&shim_dir)? {
+        println!("installed shim: {}", p.display());
+    }
+    println!("\nAdd to your shell profile (~/.zshrc or ~/.bashrc):");
+    println!("  export PATH=\"{}:$PATH\"", shim_dir.display());
+    Ok(())
 }
 
 fn config_set(args: ConfigSetArgs) -> Result<()> {
