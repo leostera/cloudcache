@@ -24,6 +24,7 @@ parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 tokio.workspace = true
 toml.workspace = true
 walkdir.workspace = true
@@ -32,6 +33,3 @@ zstd.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser.workspace = true
 libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3"

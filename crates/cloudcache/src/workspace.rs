@@ -241,8 +241,10 @@ pub fn restore(root_modules: &Path, project_dir: &Path) -> Result<Vec<PathBuf>> 
 
 /// Copies `src` to a temporary sibling of `dst`, then swaps it in.
 fn replace_with_copy(src: &Path, dst: &Path) -> Result<()> {
-    let tmp = dst.with_file_name(format!("{NODE_MODULES}.cloudcache-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
+    let stage = tempfile::Builder::new()
+        .prefix(".cloudcache-member-")
+        .tempdir_in(dst.parent().context("member output has no parent")?)?;
+    let tmp = stage.path().join(NODE_MODULES);
     copy_tree(src, &tmp).with_context(|| format!("copy {} to {}", src.display(), tmp.display()))?;
     match fs::symlink_metadata(dst) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(dst)?,
@@ -257,21 +259,57 @@ fn replace_with_copy(src: &Path, dst: &Path) -> Result<()> {
 /// Recreates `src` at `dst`: directories, regular files with their permissions, and symlinks
 /// with their targets unchanged.
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    // Bound both queued paths and concurrent reads. A symlink-only pnpm member never
+    // spawns a thread; large npm members can overlap NFS reads and pack downloads.
+    const BATCH: usize = 256;
+    let mut files = Vec::new();
     for entry in WalkDir::new(src).follow_links(false) {
         let entry = entry?;
         let to = dst.join(entry.path().strip_prefix(src)?);
         let file_type = entry.file_type();
         if file_type.is_dir() {
-            fs::create_dir_all(&to)?;
+            fs::create_dir(&to)?;
             let mode = entry.metadata()?.permissions().mode() & 0o7777;
             fs::set_permissions(&to, fs::Permissions::from_mode(mode | 0o700))?;
         } else if file_type.is_symlink() {
             symlink(fs::read_link(entry.path())?, &to)?;
         } else if file_type.is_file() {
-            fs::copy(entry.path(), &to)?;
+            files.push((entry.into_path(), to));
+            if files.len() == BATCH {
+                copy_files(&files)?;
+                files.clear();
+            }
         }
     }
-    Ok(())
+    copy_files(&files)
+}
+
+fn copy_files(files: &[(PathBuf, PathBuf)]) -> Result<()> {
+    const WORKERS: usize = 8;
+    fn copy(chunk: &[(PathBuf, PathBuf)]) -> Result<()> {
+        for (from, to) in chunk {
+            // Reserve the name in our private stage. Even on a case-folding volume, a
+            // file cannot overwrite a symlink or a file created by another worker.
+            fs::File::create_new(to)?;
+            fs::copy(from, to).with_context(|| format!("copy {}", from.display()))?;
+        }
+        Ok(())
+    }
+    if files.len() < WORKERS * 2 {
+        return copy(files);
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = files
+            .chunks(files.len().div_ceil(WORKERS))
+            .map(|chunk| std::thread::Builder::new().spawn_scoped(scope, move || copy(chunk)))
+            .collect::<std::io::Result<_>>()?;
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("workspace copy worker panicked"))??;
+        }
+        Ok(())
+    })
 }
 
 /// Rewrites pnpm's workspace state so its project paths are under `project_dir`, validated now.
@@ -452,6 +490,32 @@ mod tests {
             .collect();
         assert_eq!(keys, [root.clone(), format!("{root}/packages/app")].into());
         assert!(state["lastValidatedTimestamp"].as_u64().unwrap() > 1);
+    }
+
+    #[test]
+    fn copies_multiple_batches_before_replacing_a_member() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join(NODE_MODULES);
+        fs::create_dir(&src)?;
+        fs::create_dir(&dst)?;
+        fs::write(dst.join("stale"), "old")?;
+        for i in 0i32..301 {
+            fs::write(src.join(i.to_string()), i.to_le_bytes())?;
+        }
+        symlink("299", src.join("alias"))?;
+        replace_with_copy(&src, &dst)?;
+        assert!(!dst.join("stale").exists());
+        for i in 0i32..301 {
+            assert_eq!(fs::read(dst.join(i.to_string()))?, i.to_le_bytes());
+        }
+        assert_eq!(fs::read_link(dst.join("alias"))?, Path::new("299"));
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 2);
+        // A failed copy cannot publish an incomplete tree or leave its stage behind.
+        assert!(replace_with_copy(&src.join("not-present"), &dst).is_err());
+        assert_eq!(fs::read(dst.join("alias"))?, 299i32.to_le_bytes());
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 2);
+        Ok(())
     }
 
     #[test]

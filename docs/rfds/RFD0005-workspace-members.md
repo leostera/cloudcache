@@ -82,7 +82,9 @@ would be incomplete.
 **Hit.** After mounting the root tree, each stored member directory is copied out of the mount
 into `<member>/node_modules` (to a temporary sibling, then renamed over what was there). A copy,
 not a symlink into the mount: the member's links are relative (`../../../node_modules/.pnpm/…`)
-and must resolve from the member's location. These directories are small, mostly symlinks. If a
+and must resolve from the member's location. Link-only members need no copy workers. For bulk
+members, up to eight workers copy a batch of at most 256 regular files into a private stage;
+a failed batch is never published. If a
 stored member is missing from the checkout, or the copy fails, the mount is undone and the real
 install runs.
 
