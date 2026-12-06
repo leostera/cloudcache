@@ -7,7 +7,7 @@ import { Meter, MeterIndicator, MeterLabel, MeterTrack, MeterValue } from "@ui-s
 import { SegmentedControl, SegmentedControlIndicator, SegmentedControlItem } from "@ui-sdk/react/segmented-control";
 import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
 import { useMemo, useState, type ReactNode } from "react";
-import type { LedgerStats } from "../server/ledger.js";
+import type { LedgerStats } from "../stats/stats.js";
 import { formatBytes, formatPercent, formatRelative } from "./format.js";
 
 export type DashboardProps = Readonly<{ stats: LedgerStats; instance: string }>;

@@ -31,6 +31,7 @@
   "include": [
     "src/index.ts",
     "src/server/**/*.ts",
+    "src/stats/**/*.ts",
     "src/ui/**/*.ts",
     "src/ui/**/*.tsx",
     "src/cloudflare.ts",

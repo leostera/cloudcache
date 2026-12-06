@@ -3,7 +3,7 @@
 // static-assets binding.
 
 import { renderToString } from "react-dom/server";
-import type { LedgerStats } from "../server/ledger.js";
+import type { LedgerStats } from "../stats/stats.js";
 import { CLIENT_CSS, CLIENT_CSS_FILE, CLIENT_JS, CLIENT_JS_FILE } from "./assets.generated.js";
 import { Dashboard, type DashboardProps } from "./Dashboard.js";
 

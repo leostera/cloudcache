@@ -1,12 +1,12 @@
 // Starts the real Worker in Miniflare with a few seeded trees and Bazel actions, for working on
-// the dashboard: `node scripts/dev-dashboard.ts`, then open the printed URL (token: dev).
+// the dashboard: `node tests/dev-dashboard.ts`, then open the printed URL (token: dev).
 
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { startWorker } from "../tests/worker.ts";
+import { startWorker } from "./worker.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const BIN = resolve(ROOT, "target/release/cloudcache");

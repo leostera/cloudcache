@@ -9,12 +9,8 @@
 
 import { DurableObject, type SqlStorageValue } from "cloudflare:workers";
 import { manifestBlobRefs } from "./manifest.js";
+import type { BlobNamespace, CollectionRun, LedgerStats, Policy, RootKind } from "../stats/stats.js";
 import type { R2BucketLike } from "./types.js";
-
-/** Blob namespaces: BLAKE3 packs (`b/`) and Bazel's SHA-256 CAS (`bazel/cas/`). */
-export type BlobNamespace = "b" | "cas";
-/** Root kinds: tree manifests (`m/`) and Bazel action results (`bazel/ac/`). */
-export type RootKind = "tree" | "action";
 
 export type BlobRef = Readonly<{ ns: BlobNamespace; hash: string }>;
 export type PublishResult = { ok: true } | { ok: false; missing: string[] };
@@ -28,45 +24,6 @@ export interface LedgerEnv {
   /** Test-only: overrides the 24-hour grace window, in milliseconds. */
   CLOUDCACHE_TEST_GRACE_MS?: string;
 }
-
-/** Collection policy, parsed once from the Worker's text bindings. */
-export type Policy = Readonly<{
-  retentionMs: number;
-  maxStorageBytes: number | null;
-  graceMs: number;
-}>;
-
-export type CollectionRun = {
-  startedAt: number;
-  finishedAt: number;
-  rootsExpired: number;
-  blobsDeleted: number;
-  bytesFreed: number;
-};
-
-export type LedgerStats = {
-  now: number;
-  complete: boolean;
-  policy: Policy;
-  nextCollectionAt: number | null;
-  blobs: { ns: BlobNamespace; count: number; bytes: number }[];
-  unreferenced: { count: number; bytes: number };
-  roots: { kind: RootKind; count: number; bytes: number; hits: number }[];
-  tools: { tool: string; roots: number; bytes: number; hits7d: number; misses7d: number; lastUsedAt: number | null }[];
-  trees: {
-    name: string;
-    tool: string;
-    manifestBytes: number;
-    bytes: number;
-    exclusiveBytes: number;
-    blobs: number;
-    hits: number;
-    createdAt: number;
-    lastUsedAt: number;
-    expiresAt: number;
-  }[];
-  runs: CollectionRun[];
-};
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
