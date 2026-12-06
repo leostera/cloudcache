@@ -69,6 +69,16 @@ pub struct CloudCacheFuse {
     stats: Arc<FsStats>,
 }
 
+impl std::fmt::Debug for CloudCacheFuse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudCacheFuse")
+            .field("dirty_dir", &self.dirty_dir)
+            .field("uid", &self.uid)
+            .field("gid", &self.gid)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CloudCacheFuse {
     fn from_manifest(
         manifest: Manifest,
@@ -182,7 +192,9 @@ impl CloudCacheFuse {
                     blob_offset,
                     size,
                 }) => (*blob_hash, *encoding, *blob_offset, *size),
-                _ => return Err(libc::EISDIR),
+                FuseNodeKind::Dir { .. } | FuseNodeKind::Symlink { .. } => {
+                    return Err(libc::EISDIR);
+                }
             }
         };
         let (blob_hash, encoding, blob_offset, size) = backing;
@@ -220,7 +232,7 @@ impl CloudCacheFuse {
                 });
                 Ok(dst)
             }
-            _ => {
+            FuseNodeKind::Dir { .. } | FuseNodeKind::Symlink { .. } => {
                 drop(tree);
                 let _ = fs::remove_file(&tmp);
                 Err(libc::EISDIR)
@@ -295,7 +307,7 @@ impl Filesystem for CloudCacheFuse {
             let ftype = match tree.nodes.get(&cid).map(|n| &n.kind) {
                 Some(FuseNodeKind::Dir { .. }) => FileType::Directory,
                 Some(FuseNodeKind::Symlink { .. }) => FileType::Symlink,
-                _ => FileType::RegularFile,
+                Some(FuseNodeKind::File(_)) | None => FileType::RegularFile,
             };
             entries.push((cid, ftype, name.clone()));
         }
@@ -311,6 +323,7 @@ impl Filesystem for CloudCacheFuse {
         reply.opened(0, 0);
     }
 
+    // semguard: -rust/too-many-params -- fuser::Filesystem::read fixes this signature.
     fn read(
         &mut self,
         _req: &Request<'_>,
@@ -332,7 +345,7 @@ impl Filesystem for CloudCacheFuse {
                     reply.error(libc::EISDIR);
                     return;
                 }
-                _ => {
+                Some(FuseNodeKind::Symlink { .. }) | None => {
                     reply.error(libc::ENOENT);
                     return;
                 }
@@ -364,6 +377,7 @@ impl Filesystem for CloudCacheFuse {
         }
     }
 
+    // semguard: -rust/too-many-params -- fuser::Filesystem::write fixes this signature.
     fn write(
         &mut self,
         _req: &Request<'_>,
@@ -409,6 +423,7 @@ impl Filesystem for CloudCacheFuse {
         reply.written(data.len() as u32);
     }
 
+    // semguard: -rust/too-many-params -- fuser::Filesystem::setattr fixes this signature.
     fn setattr(
         &mut self,
         _req: &Request<'_>,
@@ -468,6 +483,7 @@ impl Filesystem for CloudCacheFuse {
         reply.attr(&TTL, &self.attr_of(node));
     }
 
+    // semguard: -rust/too-many-params -- fuser::Filesystem::create fixes this signature.
     fn create(
         &mut self,
         _req: &Request<'_>,
@@ -506,6 +522,7 @@ impl Filesystem for CloudCacheFuse {
         }
     }
 
+    // semguard: -rust/too-many-params -- fuser::Filesystem::mkdir fixes this signature.
     fn mkdir(
         &mut self,
         _req: &Request<'_>,
@@ -538,7 +555,7 @@ impl Filesystem for CloudCacheFuse {
                 reply.ok();
             }
             FuseNodeKind::Dir { .. } => reply.error(libc::ENOTEMPTY),
-            _ => reply.error(libc::ENOTDIR),
+            FuseNodeKind::File(_) | FuseNodeKind::Symlink { .. } => reply.error(libc::ENOTDIR),
         }
     }
 
@@ -560,6 +577,7 @@ impl Filesystem for CloudCacheFuse {
         }
     }
 
+    // semguard: -rust/too-many-params -- fuser::Filesystem::rename fixes this signature.
     fn rename(
         &mut self,
         _req: &Request<'_>,
@@ -653,9 +671,10 @@ impl FuseTree {
             if ino == ancestor {
                 return true;
             }
+            // The root (ino 1) is its own parent; anything without a node is outside the tree.
             match self.nodes.get(&ino) {
                 Some(node) if node.parent != ino && ino != 1 => ino = node.parent,
-                _ => return false,
+                Some(_) | None => return false,
             }
         }
     }
