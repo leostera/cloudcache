@@ -13,7 +13,7 @@ use cloudcache::config::Config;
 use cloudcache::daemon::{
     DaemonReq, DaemonResp, ensure_daemon_running, run_daemon, send_request, socket_path,
 };
-use cloudcache::manifest::{Manifest, ingest_dir};
+use cloudcache::manifest::{Compression, IngestOptions, Manifest, Packing, ingest_dir};
 use cloudcache::mount::MountedTree;
 use cloudcache::{mock_remote, push, shim};
 
@@ -418,7 +418,19 @@ async fn run(cli: Cli) -> Result<()> {
             no_compress,
         } => {
             let t0 = Instant::now();
-            let r = ingest_dir(&source, &store, &manifest, !no_pack, !no_compress)?;
+            let options = IngestOptions {
+                packing: if no_pack {
+                    Packing::OnePerFile
+                } else {
+                    Packing::PackSmallFiles
+                },
+                compression: if no_compress {
+                    Compression::Off
+                } else {
+                    Compression::Zstd
+                },
+            };
+            let r = ingest_dir(&source, &store, &manifest, options)?;
             let elapsed = t0.elapsed();
             println!(
                 "ingested {} in {:.2}s (pack={}, zstd={})",

@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use crate::blob_store::HttpAuth;
 use crate::config::Config;
 use crate::daemon::{DaemonReq, DaemonResp, ensure_daemon_running, send_request};
-use crate::manifest::ingest_dir_with_grafts;
+use crate::manifest::{IngestOptions, ingest_dir_with_grafts};
 use crate::push::{push_manifest, remote_manifest_exists};
 use crate::recipes::{self, CacheKey, RECIPES, Recipe};
 use crate::workspace::{self, Members};
@@ -142,7 +142,13 @@ pub async fn sync_tree(
             output.display(),
             key.name
         );
-        ingest_dir_with_grafts(&output, &grafts, &stage_store, &manifest_path, true, true)?;
+        ingest_dir_with_grafts(
+            &output,
+            &grafts,
+            &stage_store,
+            &manifest_path,
+            IngestOptions::DEFAULT,
+        )?;
         push_manifest(
             &manifest_path,
             &stage_store,

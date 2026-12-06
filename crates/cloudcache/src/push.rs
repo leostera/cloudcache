@@ -304,7 +304,7 @@ mod tests {
 
     use super::push_manifest;
     use crate::blob_store::HttpAuth;
-    use crate::manifest::ingest_dir;
+    use crate::manifest::{IngestOptions, ingest_dir};
 
     /// A remote whose first has-check claims every blob present, and whose first publish then
     /// finds them collected: what a collection between the two looks like to a client.
@@ -366,7 +366,7 @@ mod tests {
         std::fs::write(src.join("pkg/index.js"), "export const x = 1;\n").unwrap();
         let store = dir.path().join("store");
         let manifest = dir.path().join("tree.ccfs");
-        ingest_dir(&src, &store, &manifest, true, true).unwrap();
+        ingest_dir(&src, &store, &manifest, IngestOptions::DEFAULT).unwrap();
 
         let remote = Arc::new(Mutex::new(Remote::default()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
