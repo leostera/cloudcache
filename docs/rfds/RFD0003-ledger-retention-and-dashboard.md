@@ -269,6 +269,10 @@ the Workers Paid plan; the existing BLAKE3 verification of 4 MiB packs already d
 
 ## Unresolved questions
 
+- A mount keeps its tree's *name* alive, not the version it mounted. If two publishes of one name
+  with different contents commit around a mount, the mounted version's exclusive blobs are no
+  longer referenced, and are collected after the grace window. Fixing it needs versioned roots
+  (references keyed by etag, refreshed by heartbeats that send the version they mounted).
 - Whether to expose the dashboard data as JSON for external monitoring.
 
 ## Future possibilities
