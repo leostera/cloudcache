@@ -97,16 +97,25 @@ impl State {
     }
 }
 
-model fixed {
+// Invariant-only induction scope. The positive model below restores terminal/deadlock
+// and temporal requirements, which must still pass bounded checking.
+model proof_fixed {
     const VERIFY_ON_PUT = true;
     const VERIFY_ON_GET = true;
     init = State::init;
     next = State::next;
-    terminal = State::is_done;
     invariants = [
         State::r2_never_holds_corrupt_blob,
         State::local_cache_never_admits_corrupt_blob,
     ];
+    properties = [];
+    deadlock = false;
+}
+
+model fixed {
+    ..proof_fixed;
+    deadlock = true;
+    terminal = State::is_done;
 }
 
 // Bug model: Worker skips hash verification on PUT -> shared R2 bucket can be poisoned.

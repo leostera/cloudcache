@@ -170,7 +170,9 @@ impl State {
     }
 }
 
-model fixed {
+// Invariant-only induction scope. The positive model below restores terminal/deadlock
+// and temporal requirements, which must still pass bounded checking.
+model proof_fixed {
     const N = 4;
     const CAP = 2;
     const MAX_READS = 4;
@@ -178,12 +180,19 @@ model fixed {
     const REQUIRE_R2_BEFORE_EVICT = true;
     init = State::init;
     next = State::next;
-    terminal = State::is_done;
     invariants = [
         State::active_reads_present_locally,
         State::evicted_always_recoverable,
         State::state_well_formed,
     ];
+    properties = [];
+    deadlock = false;
+}
+
+model fixed {
+    ..proof_fixed;
+    deadlock = true;
+    terminal = State::is_done;
     properties = [State::cache_reclaims_to_cap];
     fairness = [
         weakly_fair(State::finish_read),

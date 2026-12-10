@@ -5,6 +5,12 @@ lazy-hydration mount, bounded local LRU eviction, copy-on-write worktree isolati
 content-integrity protocols. Each file pairs a `fixed` model with bug models
 (`expect = invariant(...)`) proving every check catches regressions.
 
+`spock check` runs the original positive models, including their liveness and deadlock
+requirements, and the expected bug witnesses. `prove.sh` selects explicit `proof_fixed`
+models that inherit the same constants, transitions and invariants but declare an
+invariant-only scope (`properties = []; deadlock = false;`). Induction does not check
+temporal properties or deadlock freedom; those remain required by the original models.
+
 ```sh
 spock check specs --no-cache
 sh specs/prove.sh                 # Z3 unbounded inductive proofs

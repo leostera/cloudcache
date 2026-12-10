@@ -210,6 +210,13 @@ model fixed {
     ];
 }
 
+// Induction proves safety only; fixed retains its bounded liveness/deadlock checks.
+model proof_fixed {
+    ..fixed;
+    properties = [];
+    deadlock = false;
+}
+
 // Bug model: a re-upload that does not wait for an in-flight deletion is deleted after it lands.
 model upload_skips_deletion_wait {
     ..fixed;

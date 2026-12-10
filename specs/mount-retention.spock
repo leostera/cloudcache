@@ -144,6 +144,13 @@ model fixed {
     invariants = [State::mounted_reads_never_miss, State::protocol_invariants];
 }
 
+// Induction proves safety only; fixed retains its bounded liveness/deadlock checks.
+model proof_fixed {
+    ..fixed;
+    properties = [];
+    deadlock = false;
+}
+
 // Bug model: budget expiry in plain least-recently-used order removes a mounted tree that was
 // used minutes ago once the bucket is over budget, and collection then deletes its blobs.
 model budget_expires_mounted_tree {

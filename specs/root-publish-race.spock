@@ -136,6 +136,13 @@ model fixed {
     invariants = [State::served_root_is_complete, State::protocol_invariants];
 }
 
+// Induction proves safety only; fixed retains its bounded liveness/deadlock checks.
+model proof_fixed {
+    ..fixed;
+    properties = [];
+    deadlock = false;
+}
+
 // Bug model: references are not bound to the object, so the last put and the last commit can come
 // from different clients and collection deletes what the served object references.
 model refs_unbound_to_object {

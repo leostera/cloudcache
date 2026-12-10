@@ -140,6 +140,13 @@ model fixed {
     ];
 }
 
+// Induction proves safety only; fixed retains its bounded liveness/deadlock checks.
+model proof_fixed {
+    ..fixed;
+    properties = [];
+    deadlock = false;
+}
+
 // Bug model: mutating the shared cached blob in place corrupts W2's reads.
 model mutates_shared_blob_in_place {
     ..fixed;
