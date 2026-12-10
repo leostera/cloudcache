@@ -13,11 +13,11 @@
         "cloudcache-cli": "workspace:*",
         "esbuild": "^0.28.2",
         "miniflare": "5.20261006.1-alpha",
-        "spock-cli": "^0.13.0",
+        "spock-cli": "^0.15.0",
         "typescript": "^5.9.3",
         "vite": "^8.4.1",
         "vitest": "^4.1.7",
-        "vitest-spock": "^0.13.0",
+        "vitest-spock": "^0.15.0",
         "zod": "^4.6.7",
       },
     },
@@ -465,7 +465,7 @@
 
     "source-map-js": ["source-map-js@1.3.0", "", {}, "sha512-pdUVfIWcK0kCgK831ibqkZDcL7I9zljjOu0TQFnA+fiQ6y1CYqYB7RkTOHHO45FGMg5P/Mvk/+4ToQ7gAYAL5Q=="],
 
-    "spock-cli": ["spock-cli@0.13.0", "", { "bin": { "spock": "bin/spock" } }, "sha512-z1zTRDs5m1I78di8puGXifyzYVsGjl1t9SBtyYyfJzLKVTIr1mSwsCKk6wNqhDiJLxtyw0Aac9SoBj/FL1Ib6g=="],
+    "spock-cli": ["spock-cli@0.15.0", "", { "bin": { "spock": "bin/spock", "spock-pin": "bin/spock-pin.mjs" } }, "sha512-X6aoPysIgP370LtLP5GPKNtuTdhZJcvgjBNuhejLvdXsApRzQ3wc8eK+inbsu4Tk7qp4E076ivWOrFK9tUP8HQ=="],
 
     "stackback": ["stackback@0.0.2", "", {}, "sha512-1XMJE5fQo1jGH6Y/7ebnwPOBEkIEnT4QF32d5R1+VXdXveM0IBMJt8zfaxX1P3QhVwrYe+576+jkANtSS2mBbw=="],
 
@@ -497,7 +497,7 @@
 
     "vitest": ["vitest@4.1.12", "", { "dependencies": { "@vitest/expect": "4.1.12", "@vitest/mocker": "4.1.12", "@vitest/pretty-format": "4.1.12", "@vitest/runner": "4.1.12", "@vitest/snapshot": "4.1.12", "@vitest/spy": "4.1.12", "@vitest/utils": "4.1.12", "es-module-lexer": "^2.0.0", "expect-type": "^1.3.0", "magic-string": "^0.30.21", "obug": "^2.1.1", "pathe": "^2.0.3", "picomatch": "^4.0.3", "std-env": "^4.0.0-rc.1", "tinybench": "^2.9.0", "tinyexec": "^1.0.2", "tinyglobby": "^0.2.15", "tinyrainbow": "^3.1.0", "vite": "^6.0.0 || ^7.0.0 || ^8.0.0", "why-is-node-running": "^2.3.0" }, "peerDependencies": { "@edge-runtime/vm": "*", "@opentelemetry/api": "^1.9.0", "@types/node": "^20.0.0 || ^22.0.0 || >=24.0.0", "@vitest/browser-playwright": "4.1.12", "@vitest/browser-preview": "4.1.12", "@vitest/browser-webdriverio": "^4.1.11", "@vitest/coverage-istanbul": "4.1.12", "@vitest/coverage-v8": "4.1.12", "@vitest/ui": "4.1.12", "happy-dom": "*", "jsdom": "*" }, "optionalPeers": ["@edge-runtime/vm", "@opentelemetry/api", "@types/node", "@vitest/browser-playwright", "@vitest/browser-preview", "@vitest/browser-webdriverio", "@vitest/coverage-istanbul", "@vitest/coverage-v8", "@vitest/ui", "happy-dom", "jsdom"], "bin": { "vitest": "./vitest.mjs" } }, "sha512-5eWdz2yb3ajxWF3C8C4TjkXl7FGm3n2E/VlazALrQHzK7nYMSGFnCZto0bbPNl77AwkOZVLk0YnBAejUu0NiWA=="],
 
-    "vitest-spock": ["vitest-spock@0.13.0", "", { "peerDependencies": { "vitest": ">=2.0.0" }, "optionalPeers": ["vitest"] }, "sha512-fBZIq8jsnZp3jSFtguS6WGGvqYoR/bm8C6TkOKraryaGXCBgoFqrsV0JAuFWuxTEwvOhxwZX44OEN8jeK+EDVw=="],
+    "vitest-spock": ["vitest-spock@0.15.0", "", { "peerDependencies": { "vitest": ">=2.0.0" }, "optionalPeers": ["vitest"] }, "sha512-j83Y1He3U4zykUM2THGyvFTzDEvGn3bXmQXCkVBqWNR4iNQF6YByNpBJDBw8GG4DbrzWjEAo3eAMCu/wGMo2nA=="],
 
     "why-is-node-running": ["why-is-node-running@2.3.0", "", { "dependencies": { "siginfo": "^2.0.0", "stackback": "0.0.2" }, "bin": { "why-is-node-running": "cli.js" } }, "sha512-hUrmaWBdVDcxvYqnyh09zunKzROWjbZTiNy8dBEjkS7ehEDQibXJ7XvlmtbwuTclUiIyN+CyXQD4Vmko8fNm8w=="],
 

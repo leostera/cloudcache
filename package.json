@@ -8,7 +8,7 @@
   ],
   "scripts": {
     "pkg:build": "bun run --cwd packages/cloudcache-cli build",
-    "specs:check": "spock test specs --no-cache",
+    "specs:check": "spock check specs --no-cache",
     "specs:prove": "sh specs/prove.sh",
     "test:conformance": "vitest run",
     "test:typecheck": "tsc -p tsconfig.json",
@@ -27,11 +27,11 @@
     "cloudcache-cli": "workspace:*",
     "esbuild": "^0.28.2",
     "miniflare": "5.20261006.1-alpha",
-    "spock-cli": "^0.13.0",
+    "spock-cli": "^0.15.0",
     "typescript": "^5.9.3",
     "vite": "^8.4.1",
     "vitest": "^4.1.7",
-    "vitest-spock": "^0.13.0",
+    "vitest-spock": "^0.15.0",
     "zod": "^4.6.7"
   }
 }

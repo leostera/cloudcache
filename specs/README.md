@@ -6,7 +6,7 @@ content-integrity protocols. Each file pairs a `fixed` model with bug models
 (`expect = invariant(...)`) proving every check catches regressions.
 
 ```sh
-spock test specs --no-cache
+spock check specs --no-cache
 sh specs/prove.sh                 # Z3 unbounded inductive proofs
 SPOCK_SOLVER=cvc5 sh specs/prove.sh
 ```
