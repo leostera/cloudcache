@@ -438,6 +438,7 @@ pub fn read_file_range(path: &Path, offset: u64, count: u32) -> Result<Vec<u8>> 
 
 #[cfg(test)]
 mod tests {
+    use cloudcache_core::lru::{Durability, EvictionPolicy};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -604,6 +605,89 @@ mod tests {
                 store.local_blob_count()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn local_only_blob_survives_restart_and_eviction_pressure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        // Remote points to an unreachable port so background PUT fails (blob remains LocalOnly).
+        let remote = "http://127.0.0.1:1".to_owned();
+        let auth = HttpAuth::default();
+
+        let payload = vec![0x5a_u8; 4096];
+        let hash = {
+            let store = Arc::new(
+                BlobStore::new(cache_dir.clone(), 4096, Some(remote.clone()), &auth).unwrap(),
+            );
+            let h = store.store_bytes(payload.clone()).await.unwrap();
+            assert!(store.path_for(&h).exists());
+            h
+        };
+
+        // Restart BlobStore over the same cache_dir and introduce another confirmed blob that
+        // pushes total_bytes over max_bytes.
+        let store2 =
+            Arc::new(BlobStore::new(cache_dir.clone(), 4096, Some(remote), &auth).unwrap());
+        let other_hash = BlobHash([0xee; 32]);
+        {
+            let mut lru = store2.lru.lock();
+            lru.insert(other_hash, 4096, Durability::InR2);
+            let evicted = lru.evict_over(4096, Some(other_hash), EvictionPolicy::DurableOnly);
+            assert!(
+                !evicted.iter().any(|e| e.hash == hash),
+                "unconfirmed LocalOnly blob was evicted after restart!"
+            );
+        }
+        assert_eq!(std::fs::read(store2.path_for(&hash)).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn post_burst_read_reclaims_cache_back_within_max_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let auth = HttpAuth::default();
+        // Tight cap: 1 blob (4096 bytes).
+        let store = Arc::new(BlobStore::new(cache_dir.clone(), 4096, None, &auth).unwrap());
+
+        let b1 = vec![0x11_u8; 4096];
+        let b2 = vec![0x22_u8; 4096];
+        let h1 = BlobHash(*blake3::hash(&b1).as_bytes());
+        let h2 = BlobHash(*blake3::hash(&b2).as_bytes());
+
+        // Write both blobs on disk and pin both (simulating an overlapping 2-blob read burst
+        // that pushed total_bytes = 8192 > max_bytes = 4096 while pinned).
+        for (h, bytes) in [(h1, &b1), (h2, &b2)] {
+            let p = store.path_for(&h);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+        }
+        {
+            let mut lru = store.lru.lock();
+            lru.insert(h1, 4096, Durability::InR2);
+            lru.pin(h1);
+            lru.insert(h2, 4096, Durability::InR2);
+            lru.pin(h2);
+            assert!(lru.evict_over(4096, None, EvictionPolicy::Any).is_empty());
+            lru.unpin(h1);
+            lru.unpin(h2);
+        }
+        assert_eq!(store.local_bytes(), 8192);
+
+        // Performing a read_slice (local hit) must reclaim deferred over-cap blobs upon unpin.
+        let file = FileInBlob {
+            blob: h2,
+            encoding: BlobEncoding::Raw,
+            blob_offset: 0,
+            size: 4096,
+        };
+        let got = store.read_slice(file, 0, 64).await.unwrap();
+        assert_eq!(got, &b2[..64]);
+        assert!(
+            store.local_bytes() <= 4096,
+            "cache remained over cap ({} > 4096) after read burst drained",
+            store.local_bytes()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -177,3 +177,53 @@ impl LruState {
         evicted
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash(id: u8) -> BlobHash {
+        BlobHash([id; 32])
+    }
+
+    #[test]
+    fn evicted_blob_reinserted_as_local_only_is_not_evicted_under_durable_only() {
+        let mut lru = LruState::new();
+        let h1 = hash(1);
+        let h2 = hash(2);
+        let h3 = hash(3);
+
+        // h1 was previously in R2 and later evicted (e.g., before remote GC deleted it).
+        lru.insert(h1, 100, Durability::InR2);
+        lru.insert(h2, 100, Durability::InR2);
+        let evicted = lru.evict_over(100, Some(h2), EvictionPolicy::DurableOnly);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].hash, h1);
+
+        // Later, h1 is written locally via store_bytes (LocalOnly, R2 upload not yet confirmed).
+        lru.insert(h1, 100, Durability::LocalOnly);
+        // Another durable blob arrives and pushes total_bytes over cap.
+        lru.insert(h3, 100, Durability::InR2);
+        let evicted2 = lru.evict_over(100, Some(h3), EvictionPolicy::DurableOnly);
+        assert!(
+            !evicted2.iter().any(|e| e.hash == h1),
+            "LocalOnly blob h1 must not be evicted due to stale confirmed_in_r2 state"
+        );
+        assert!(lru.contains(&h1));
+    }
+
+    #[test]
+    fn repeated_touches_below_cap_keep_queue_bounded() {
+        let mut lru = LruState::new();
+        let h1 = hash(1);
+        lru.insert(h1, 64, Durability::InR2);
+        for _ in 0..10_000 {
+            assert!(lru.touch(&h1));
+        }
+        assert!(
+            lru.queue.len() <= 512,
+            "LruState::queue grew unbounded to {} entries on repeated cache hits",
+            lru.queue.len()
+        );
+    }
+}
