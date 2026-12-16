@@ -29,7 +29,7 @@ const REFETCH_MIN_MS = 30 * 1000;
 /** Every request waits on a key fetch, so it may not hang. */
 const FETCH_TIMEOUT_MS = 5 * 1000;
 
-type KeySet = { keys: Map<string, CryptoKey>; fetchedAt: number };
+type KeySet = { keys: Map<string, CryptoKey>; fetchedAt: number; lastAttemptAt: number };
 const keySets = new Map<string, KeySet>();
 /** One key fetch per team at a time; concurrent requests share it. */
 const inFlight = new Map<string, Promise<KeySet>>();
@@ -78,7 +78,8 @@ async function fetchKeys(teamDomain: string, fetchFn: FetchLike, now: number): P
       keys.set(kid, await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]));
     }),
   );
-  const set = { keys, fetchedAt: now };
+  if (keys.size === 0) throw new Error("Access certs: response contained no RSA signing keys");
+  const set = { keys, fetchedAt: now, lastAttemptAt: now };
   keySets.set(teamDomain, set);
   return set;
 }
@@ -99,7 +100,8 @@ async function refreshKeys(teamDomain: string, fetchFn: FetchLike, now: number):
     const cached = keySets.get(teamDomain);
     if (cached === undefined) throw new AccessKeysUnavailable(`cannot fetch Access keys for ${teamDomain}: ${String(error)}`);
     logWarn({ message: "Access key refresh failed; using cached keys", teamDomain, error: String(error) });
-    // Back off: the next attempt waits as long as an unknown key ID would.
+    // Back off: the next attempt (TTL or unknown key ID) waits at least REFETCH_MIN_MS.
+    cached.lastAttemptAt = Math.max(cached.lastAttemptAt, now);
     cached.fetchedAt = Math.max(cached.fetchedAt, now - KEYS_TTL_MS + REFETCH_MIN_MS);
     return cached;
   }
@@ -108,7 +110,7 @@ async function refreshKeys(teamDomain: string, fetchFn: FetchLike, now: number):
 async function keyFor(config: AccessConfig, kid: string, fetchFn: FetchLike, now: number): Promise<CryptoKey | null> {
   let set = keySets.get(config.teamDomain);
   if (set === undefined || now - set.fetchedAt > KEYS_TTL_MS) set = await refreshKeys(config.teamDomain, fetchFn, now);
-  if (!set.keys.has(kid) && now - set.fetchedAt > REFETCH_MIN_MS) set = await refreshKeys(config.teamDomain, fetchFn, now);
+  if (!set.keys.has(kid) && now - set.lastAttemptAt > REFETCH_MIN_MS) set = await refreshKeys(config.teamDomain, fetchFn, now);
   return set.keys.get(kid) ?? null;
 }
 

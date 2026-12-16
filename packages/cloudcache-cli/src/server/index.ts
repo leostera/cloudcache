@@ -322,7 +322,9 @@ app.put("/bazel/ac/:hash", async (c) => {
   try {
     const { blobs, trees } = actionResultRefs(body);
     digests = [...blobs, ...trees];
-    const treeBodies = await mapInBatches(trees, TREE_FETCH_BATCH, async (tree) => {
+    // Bazel never uploads empty (0-byte) CAS blobs, including empty OutputDirectory Trees.
+    const nonEmptyTrees = trees.filter((t) => t.sizeBytes > 0);
+    const treeBodies = await mapInBatches(nonEmptyTrees, TREE_FETCH_BATCH, async (tree) => {
       const object = await c.env.BUCKET.get(blobKey({ ns: "cas", hash: tree.hash }));
       return { hash: tree.hash, body: object === null ? null : new Uint8Array(await object.arrayBuffer()) };
     });
