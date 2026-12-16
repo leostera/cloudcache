@@ -122,3 +122,85 @@ fn fuse_save_manifest_persists_writes_creates_renames_and_deletes() {
         b"after-edit"
     );
 }
+
+#[test]
+fn fuse_open_file_survives_unlink_and_atomic_rename_until_release() {
+    if !Path::new("/dev/fuse").exists() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("ephemeral.txt"), "initial-ephemeral").unwrap();
+    fs::write(src.join("target.txt"), "old-version").unwrap();
+
+    let cache = dir.path().join("cache");
+    let seed_store = cache.join("blobs");
+    let in_manifest = dir.path().join("in.ccfs");
+    ingest_dir(
+        &src,
+        &seed_store,
+        &in_manifest,
+        IngestOptions {
+            packing: cloudcache::manifest::Packing::OnePerFile,
+            compression: cloudcache::manifest::Compression::Off,
+        },
+    )
+    .unwrap();
+
+    let mnt = dir.path().join("mnt");
+    let out_manifest = dir.path().join("out.ccfs");
+    let bin = env!("CARGO_BIN_EXE_cloudcache");
+    let py_code = r#"
+import os, sys
+m = sys.argv[1]
+# 1. Open-then-unlink (classic POSIX temp file pattern)
+fd = os.open(os.path.join(m, "ephemeral.txt"), os.O_RDWR)
+os.unlink(os.path.join(m, "ephemeral.txt"))
+assert os.pread(fd, 64, 0) == b"initial-ephemeral"
+os.pwrite(fd, b"updated-unlinked!", 0)
+assert os.pread(fd, 64, 0) == b"updated-unlinked!"
+os.close(fd)
+# 2. Atomic rename over an open file descriptor
+fd2 = os.open(os.path.join(m, "target.txt"), os.O_RDONLY)
+with open(os.path.join(m, "target.tmp"), "wb") as f:
+    f.write(b"new-version")
+os.replace(os.path.join(m, "target.tmp"), os.path.join(m, "target.txt"))
+assert os.pread(fd2, 64, 0) == b"old-version"
+os.close(fd2)
+with open(os.path.join(m, "target.txt"), "rb") as f:
+    assert f.read() == b"new-version"
+"#;
+    let out = Command::new(bin)
+        .args([
+            "run",
+            "--manifest",
+            in_manifest.to_str().unwrap(),
+            "--cache",
+            cache.to_str().unwrap(),
+            "--mount",
+            mnt.to_str().unwrap(),
+            "--save-manifest",
+            out_manifest.to_str().unwrap(),
+            "--",
+            "python3",
+            "-c",
+            py_code,
+            mnt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "POSIX open-unlink/rename test failed on FUSE mount:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let committed = Manifest::read_from_file(&out_manifest).unwrap();
+    let files = collect_files(&committed);
+    assert!(!files.contains_key("ephemeral.txt"));
+    let (h, sz) = files["target.txt"];
+    assert_eq!(sz, 11);
+    assert_eq!(fs::read(blob_path(&seed_store, &h)).unwrap(), b"new-version");
+}

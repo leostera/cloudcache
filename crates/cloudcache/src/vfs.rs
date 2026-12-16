@@ -1154,4 +1154,94 @@ mod tests {
             .await
             .expect("commit_to_manifest must not panic under concurrent writes");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_write_and_truncate_keep_cached_size_and_read_eof_consistent() {
+        use nfsserve::nfs::{set_atime, set_gid3, set_mode3, set_mtime, set_size3, set_uid3};
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(
+            BlobStore::new(
+                tmp.path().join("blobs"),
+                64 * 1024 * 1024,
+                None,
+                &HttpAuth::default(),
+            )
+            .unwrap(),
+        );
+        let manifest = Manifest {
+            entries: vec![crate::manifest::ManifestEntry {
+                id: 1,
+                parent_id: 1,
+                name: Vec::new(),
+                mode: 0o755,
+                mtime_secs: 0,
+                mtime_nanos: 0,
+                kind: crate::manifest::EntryKind::Dir,
+            }],
+        };
+        let dirty_dir = tmp.path().join("dirty");
+        let fs = Arc::new(
+            CloudCacheFs::from_manifest(manifest, blobs, dirty_dir.clone()).unwrap(),
+        );
+        let (fid, _) = fs
+            .create(1, &fname("race.bin"), sattr3::default())
+            .await
+            .unwrap();
+
+        let sattr_len = |sz: u64| sattr3 {
+            mode: set_mode3::Void,
+            uid: set_uid3::Void,
+            gid: set_gid3::Void,
+            size: set_size3::size(sz),
+            atime: set_atime::DONT_CHANGE,
+            mtime: set_mtime::DONT_CHANGE,
+        };
+
+        for round in 0..40u64 {
+            let mut tasks = Vec::new();
+            for w in 0..4u64 {
+                let fs_c = fs.clone();
+                tasks.push(tokio::spawn(async move {
+                    let data = vec![((round + w) % 250 + 1) as u8; 128];
+                    let _ = fs_c.write(fid, w * 16, &data).await;
+                }));
+            }
+            for t in 0..3u64 {
+                let fs_c = fs.clone();
+                tasks.push(tokio::spawn(async move {
+                    let _ = fs_c.setattr(fid, sattr_len((t * 17 + round) % 64)).await;
+                }));
+            }
+            for r in 0..4u64 {
+                let fs_c = fs.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Ok((data, eof)) = fs_c.read(fid, r * 32, 128).await {
+                        assert!(
+                            !(data.is_empty() && !eof),
+                            "NFS read returned 0 bytes with eof=false (infinite client read loop)"
+                        );
+                    }
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+
+            let attr = fs.getattr(fid).await.unwrap();
+            let on_disk = std::fs::read(dirty_dir.join(format!("{fid}"))).unwrap();
+            assert_eq!(
+                attr.size,
+                on_disk.len() as u64,
+                "cached dirty inode size ({}) diverged from on-disk length ({}) on round {round}",
+                attr.size,
+                on_disk.len()
+            );
+            let (read_back, eof) = fs
+                .read(fid, 0, (on_disk.len() + 64) as u32)
+                .await
+                .unwrap();
+            assert!(eof);
+            assert_eq!(read_back, on_disk);
+        }
+    }
 }
