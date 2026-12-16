@@ -49,6 +49,8 @@ struct FuseNode {
     parent: u64,
     mode: u32,
     mtime: SystemTime,
+    open_handles: u32,
+    unlinked: bool,
     kind: FuseNodeKind,
 }
 
@@ -119,6 +121,8 @@ impl CloudCacheFuse {
                     parent: e.parent_id,
                     mode: e.mode,
                     mtime,
+                    open_handles: 0,
+                    unlinked: false,
                     kind,
                 },
             );
@@ -151,7 +155,7 @@ impl CloudCacheFuse {
     }
 
     fn attr_of(&self, node: &FuseNode) -> FileAttr {
-        let (kind, size, nlink) = match &node.kind {
+        let (kind, size, base_nlink) = match &node.kind {
             FuseNodeKind::Dir { children } => {
                 (FileType::Directory, 4096, 2 + children.len() as u32)
             }
@@ -161,6 +165,7 @@ impl CloudCacheFuse {
             }
             FuseNodeKind::Symlink { target } => (FileType::Symlink, target.len() as u64, 1),
         };
+        let nlink = if node.unlinked { 0 } else { base_nlink };
         FileAttr {
             ino: node.ino,
             size,
@@ -322,8 +327,48 @@ impl Filesystem for CloudCacheFuse {
         reply.ok();
     }
 
-    fn open(&mut self, _req: &Request<'_>, _ino: u64, _flags: i32, reply: ReplyOpen) {
-        reply.opened(0, 0);
+    fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        let mut tree = self.tree.write();
+        match tree.nodes.get_mut(&ino) {
+            Some(node) => {
+                node.open_handles += 1;
+                reply.opened(0, 0);
+            }
+            None => reply.error(libc::ENOENT),
+        }
+    }
+
+    // semguard: -rust/too-many-params -- fuser::Filesystem::release fixes this signature.
+    fn release(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        let dirty_to_remove = {
+            let mut tree = self.tree.write();
+            if let Some(node) = tree.nodes.get_mut(&ino) {
+                node.open_handles = node.open_handles.saturating_sub(1);
+                if node.unlinked && node.open_handles == 0 {
+                    match tree.nodes.remove(&ino).map(|n| n.kind) {
+                        Some(FuseNodeKind::File(FuseBacking::Dirty { path, .. })) => Some(path),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(path) = dirty_to_remove {
+            let _ = fs::remove_file(path);
+        }
+        reply.ok();
     }
 
     // semguard: -rust/too-many-params -- fuser::Filesystem::read fixes this signature.
@@ -420,7 +465,9 @@ impl Filesystem for CloudCacheFuse {
         if let Some(node) = tree.nodes.get_mut(&ino) {
             node.mtime = SystemTime::now();
             if let FuseNodeKind::File(FuseBacking::Dirty { size, .. }) = &mut node.kind {
-                *size = (*size).max(end);
+                *size = fs::metadata(&dst)
+                    .map(|m| m.len())
+                    .unwrap_or_else(|_| (*size).max(end));
             }
         }
         reply.written(data.len() as u32);
@@ -466,7 +513,7 @@ impl Filesystem for CloudCacheFuse {
             if let Some(node) = tree.nodes.get_mut(&ino)
                 && let FuseNodeKind::File(FuseBacking::Dirty { size, .. }) = &mut node.kind
             {
-                *size = new_size;
+                *size = fs::metadata(&dst).map(|m| m.len()).unwrap_or(new_size);
             }
         }
         let mut tree = self.tree.write();
@@ -503,10 +550,21 @@ impl Filesystem for CloudCacheFuse {
             reply.error(libc::EIO);
             return;
         }
-        let kind = FuseNodeKind::File(FuseBacking::Dirty { path: dst, size: 0 });
+        let kind = FuseNodeKind::File(FuseBacking::Dirty {
+            path: dst.clone(),
+            size: 0,
+        });
         match tree.insert_new(parent, name.as_bytes(), mode & !umask, kind) {
-            Ok(ino) => reply.created(&TTL, &self.attr_of(&tree.nodes[&ino]), 0, 0, 0),
-            Err(e) => reply.error(e),
+            Ok(ino) => {
+                if let Some(node) = tree.nodes.get_mut(&ino) {
+                    node.open_handles += 1;
+                }
+                reply.created(&TTL, &self.attr_of(&tree.nodes[&ino]), 0, 0, 0);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&dst);
+                reply.error(e);
+            }
         }
     }
 
@@ -649,6 +707,8 @@ impl FuseTree {
                 parent,
                 mode: mode & 0o7777,
                 mtime: SystemTime::now(),
+                open_handles: 0,
+                unlinked: false,
                 kind,
             },
         );
@@ -658,12 +718,23 @@ impl FuseTree {
     fn remove_subtree(&mut self, ino: u64) {
         let mut stack = vec![ino];
         while let Some(ino) = stack.pop() {
-            if let Some(FuseNode {
-                kind: FuseNodeKind::Dir { children },
-                ..
-            }) = self.nodes.remove(&ino)
+            if let Some(node) = self.nodes.get_mut(&ino)
+                && node.open_handles > 0
             {
-                stack.extend(children.into_values());
+                node.unlinked = true;
+                continue;
+            }
+            if let Some(node) = self.nodes.remove(&ino) {
+                match node.kind {
+                    FuseNodeKind::Dir { children } => {
+                        stack.extend(children.into_values());
+                    }
+                    FuseNodeKind::File(FuseBacking::Dirty { path, .. }) => {
+                        let _ = fs::remove_file(path);
+                    }
+                    FuseNodeKind::File(FuseBacking::Blob { .. }) | FuseNodeKind::Symlink { .. } => {
+                    }
+                }
             }
         }
     }

@@ -388,8 +388,9 @@ impl NFSFileSystem for CloudCacheFs {
     async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
         if let set_size3::size(new_size) = setattr.size {
             let dirty_path = self.ensure_dirty(id).await?;
+            let path_for_io = dirty_path.clone();
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                let f = OpenOptions::new().write(true).open(&dirty_path)?;
+                let f = OpenOptions::new().write(true).open(&path_for_io)?;
                 f.set_len(new_size)
             })
             .await
@@ -400,7 +401,9 @@ impl NFSFileSystem for CloudCacheFs {
             if let Some(inode) = tree.inodes.get_mut(&id)
                 && let InodeKind::File(FileBacking::Dirty { size, .. }) = &mut inode.kind
             {
-                *size = new_size;
+                *size = fs::metadata(&dirty_path)
+                    .map(|m| m.len())
+                    .unwrap_or(new_size);
             }
         }
 
@@ -463,19 +466,23 @@ impl NFSFileSystem for CloudCacheFs {
                         eprintln!("read error for blob {blob_hash:?}: {e:#}");
                         nfsstat3::NFS3ERR_IO
                     })?;
-                let eof = offset + data.len() as u64 >= size;
+                let eof = data.is_empty() || offset + data.len() as u64 >= size;
                 Ok((data, eof))
             }
-            FileBacking::Dirty { path, size } => {
-                if size == 0 || offset >= size {
-                    return Ok((Vec::new(), true));
-                }
-                let data =
-                    tokio::task::spawn_blocking(move || read_file_range(&path, offset, count))
-                        .await
-                        .map_err(|_| nfsstat3::NFS3ERR_IO)?
-                        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-                let eof = offset + data.len() as u64 >= size;
+            FileBacking::Dirty { path, .. } => {
+                let (data, file_len) =
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, u64)> {
+                        let file_len = fs::metadata(&path)?.len();
+                        if file_len == 0 || offset >= file_len {
+                            return Ok((Vec::new(), file_len));
+                        }
+                        let data = read_file_range(&path, offset, count)?;
+                        Ok((data, file_len))
+                    })
+                    .await
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                let eof = data.is_empty() || offset + data.len() as u64 >= file_len;
                 Ok((data, eof))
             }
         }
@@ -484,6 +491,7 @@ impl NFSFileSystem for CloudCacheFs {
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
         self.stats.writes.fetch_add(1, Ordering::Relaxed);
         let dirty_path = self.ensure_dirty(id).await?;
+        let path_for_io = dirty_path.clone();
         let owned = data.to_vec();
         let end_pos = offset + owned.len() as u64;
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -491,7 +499,7 @@ impl NFSFileSystem for CloudCacheFs {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(&dirty_path)?;
+                .open(&path_for_io)?;
             f.write_all_at(&owned, offset)
         })
         .await
@@ -500,10 +508,10 @@ impl NFSFileSystem for CloudCacheFs {
 
         let mut tree = self.tree.write();
         let inode = tree.inodes.get_mut(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-        if let InodeKind::File(FileBacking::Dirty { size, .. }) = &mut inode.kind
-            && end_pos > *size
-        {
-            *size = end_pos;
+        if let InodeKind::File(FileBacking::Dirty { size, .. }) = &mut inode.kind {
+            *size = fs::metadata(&dirty_path)
+                .map(|m| m.len())
+                .unwrap_or_else(|_| (*size).max(end_pos));
         }
         inode.mtime = now_nfstime();
         Ok(self.inode_attr(inode))
@@ -548,9 +556,10 @@ impl NFSFileSystem for CloudCacheFs {
             if matches!(inode.kind, InodeKind::Symlink { .. }) {
                 return Err(nfsstat3::NFS3ERR_EXIST);
             }
+            let actual_size = fs::metadata(&dirty_path).map(|m| m.len()).unwrap_or(0);
             inode.kind = InodeKind::File(FileBacking::Dirty {
                 path: dirty_path,
-                size: 0,
+                size: actual_size,
             });
             inode.mtime = now_nfstime();
             return Ok((id, self.inode_attr(inode)));
@@ -1180,9 +1189,7 @@ mod tests {
             }],
         };
         let dirty_dir = tmp.path().join("dirty");
-        let fs = Arc::new(
-            CloudCacheFs::from_manifest(manifest, blobs, dirty_dir.clone()).unwrap(),
-        );
+        let fs = Arc::new(CloudCacheFs::from_manifest(manifest, blobs, dirty_dir.clone()).unwrap());
         let (fid, _) = fs
             .create(1, &fname("race.bin"), sattr3::default())
             .await
@@ -1236,10 +1243,7 @@ mod tests {
                 attr.size,
                 on_disk.len()
             );
-            let (read_back, eof) = fs
-                .read(fid, 0, (on_disk.len() + 64) as u32)
-                .await
-                .unwrap();
+            let (read_back, eof) = fs.read(fid, 0, (on_disk.len() + 64) as u32).await.unwrap();
             assert!(eof);
             assert_eq!(read_back, on_disk);
         }

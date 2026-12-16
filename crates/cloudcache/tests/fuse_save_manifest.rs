@@ -202,5 +202,8 @@ with open(os.path.join(m, "target.txt"), "rb") as f:
     assert!(!files.contains_key("ephemeral.txt"));
     let (h, sz) = files["target.txt"];
     assert_eq!(sz, 11);
-    assert_eq!(fs::read(blob_path(&seed_store, &h)).unwrap(), b"new-version");
+    assert_eq!(
+        fs::read(blob_path(&seed_store, &h)).unwrap(),
+        b"new-version"
+    );
 }
