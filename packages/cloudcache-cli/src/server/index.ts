@@ -16,7 +16,7 @@ export { CloudCacheLedger } from "./ledger.js";
 
 /** The ledger's RPC surface as seen from the Worker: every method returns a promise. */
 export type LedgerRpc = {
-  [K in "has" | "beginUpload" | "finishUpload" | "publish" | "use" | "collect" | "ensureIndexed" | "stats" | "advanceClock"]:
+  [K in "has" | "beginUpload" | "finishUpload" | "beginPublishRoot" | "endPublishRoot" | "cleanupRejectedRoot" | "publish" | "use" | "collect" | "ensureIndexed" | "stats" | "advanceClock"]:
     CloudCacheLedger[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never;
 };
 
@@ -362,25 +362,44 @@ async function serveObject(c: AppContext, key: string, cacheControl: string, eta
  * parsed from: another publisher's object at the same key is a miss. The lookup refreshes it.
  */
 async function serveRoot(c: AppContext, kind: RootKind, name: string): Promise<Response> {
-  const lookup = await ledger(c.env).use(kind, name);
-  if (!lookup.live) {
-    return c.req.raw.method === "HEAD" ? c.body(null, 404) : c.text("not found", 404);
+  const key = rootKey(kind, name);
+  if (c.req.raw.method === "HEAD") {
+    const head = await c.env.BUCKET.head(key);
+    const lookup = await ledger(c.env).use(kind, name, head === null ? null : head.etag);
+    if (!lookup.live || head === null) return c.body(null, 404);
+    return c.body(null, 200, { "content-length": String(head.size) });
   }
-  return serveObject(c, rootKey(kind, name), "no-store", lookup.etag);
+  const object = await c.env.BUCKET.get(key);
+  const lookup = await ledger(c.env).use(kind, name, object === null ? null : object.etag);
+  if (!lookup.live || object === null) {
+    await object?.body.cancel().catch(() => {});
+    return c.text("not found", 404);
+  }
+  return c.body(object.body, 200, {
+    "content-type": "application/octet-stream",
+    "content-length": String(object.size),
+    "cache-control": "no-store",
+  });
 }
 
 /**
- * Stores a root's object, then commits it in the ledger, which checks every reference. A rejected
- * object is deleted again, since collection only knows objects the ledger committed. The ledger
- * binds the references to this object's etag, so if puts and commits of the same name interleave,
- * or the deletion removes another publisher's object, a lookup is a miss rather than a manifest
- * whose blobs collection may delete (specs/root-publish-race.spock).
+ * Stores a root's object, then commits it in the ledger, which checks every reference. Waits for
+ * any in-flight GC deletion of the same root key before writing to R2, and cleans up a rejected
+ * object only when no concurrent publish has superseded it.
  */
 async function publishRoot(c: AppContext, kind: RootKind, name: string, body: Uint8Array, refs: BlobRef[]): Promise<Response> {
-  const stored = await c.env.BUCKET.put(rootKey(kind, name), body);
-  const result = await ledger(c.env).publish(kind, name, body.byteLength, refs, stored?.etag ?? null);
+  const l = ledger(c.env);
+  await l.beginPublishRoot(kind, name);
+  let stored: R2ObjectLike | null = null;
+  let result: { ok: true } | { ok: false; missing: string[] };
+  try {
+    stored = await c.env.BUCKET.put(rootKey(kind, name), body);
+    result = await l.publish(kind, name, body.byteLength, refs, stored?.etag ?? null);
+  } finally {
+    await l.endPublishRoot(kind, name);
+  }
   if (!result.ok) {
-    await c.env.BUCKET.delete(rootKey(kind, name));
+    await l.cleanupRejectedRoot(kind, name, stored?.etag ?? null);
     return c.json({ error: "references missing blobs", missing: result.missing.slice(0, 100), count: result.missing.length }, 409);
   }
   return c.text("ok");

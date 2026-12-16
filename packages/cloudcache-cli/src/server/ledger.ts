@@ -149,6 +149,10 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
   private readonly policy: Policy;
   /** In-flight R2 deletions by blob key; uploads of the same blob wait for these. */
   private readonly deletions = new Map<string, Promise<void>>();
+  /** In-flight R2 deletions by root key; publishes of the same root wait for these. */
+  private readonly rootDeletions = new Map<string, Promise<void>>();
+  /** Active root publish operations by root key; rejected rollbacks skip deletion while > 0. */
+  private readonly activeRootPublishes = new Map<string, number>();
   private collecting: Promise<CollectionRun | null> | null = null;
 
   constructor(ctx: ConstructorParameters<typeof DurableObject<LedgerEnv>>[0], env: LedgerEnv) {
@@ -354,7 +358,61 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
    * R2 may be another client's; lookups serve it only if its etag is this one
    * (specs/root-publish-race.spock). `null` leaves the root unbound (indexing without an etag).
    */
-  async publish(kind: RootKind, name: string, bytes: number, refs: BlobRef[], etag: string | null): Promise<PublishResult> {
+  /** Waits for any in-flight R2 deletion of this root key and marks a publish active. */
+  async beginPublishRoot(kind: RootKind, name: string): Promise<void> {
+    const key = rootKey(kind, name);
+    while (this.rootDeletions.has(key)) {
+      await this.rootDeletions.get(key);
+    }
+    this.activeRootPublishes.set(key, (this.activeRootPublishes.get(key) ?? 0) + 1);
+  }
+
+  /** Marks an active root publish finished. */
+  endPublishRoot(kind: RootKind, name: string): void {
+    const key = rootKey(kind, name);
+    const next = (this.activeRootPublishes.get(key) ?? 0) - 1;
+    if (next <= 0) this.activeRootPublishes.delete(key);
+    else this.activeRootPublishes.set(key, next);
+  }
+
+  /**
+   * Deletes a rejected root object only if it is still uncommitted, no concurrent publish of the
+   * same key is active, and R2 still holds the rejected object's etag.
+   */
+  async cleanupRejectedRoot(kind: RootKind, name: string, etag: string | null): Promise<void> {
+    const key = rootKey(kind, name);
+    if (this.rootExists(kind, name) || (this.activeRootPublishes.get(key) ?? 0) > 0 || this.rootDeletions.has(key)) {
+      return;
+    }
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    this.rootDeletions.set(key, done);
+    try {
+      const head = await this.env.BUCKET.head(key);
+      if (
+        head !== null &&
+        (etag === null || head.etag === etag) &&
+        !this.rootExists(kind, name) &&
+        (this.activeRootPublishes.get(key) ?? 0) === 0
+      ) {
+        await this.env.BUCKET.delete(key);
+      }
+    } finally {
+      this.rootDeletions.delete(key);
+      finish();
+    }
+  }
+
+  async publish(
+    kind: RootKind,
+    name: string,
+    bytes: number,
+    refs: BlobRef[],
+    etag: string | null,
+    options?: { ifAbsent?: boolean },
+  ): Promise<PublishResult> {
     if (!this.isComplete()) {
       const unknownIn = (ns: BlobNamespace) =>
         refs.filter((r) => r.ns === ns && this.blobRow(ns, r.hash) === undefined).map((r) => r.hash);
@@ -362,6 +420,7 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     }
     const now = this.now();
     return this.ctx.storage.transactionSync((): PublishResult => {
+      if (options?.ifAbsent && this.rootExists(kind, name)) return { ok: true };
       const missing = refs.filter((r) => this.blobRow(r.ns, r.hash)?.state !== "live").map((r) => r.hash);
       if (missing.length > 0) return { ok: false, missing };
       this.ctx.storage.sql.exec(
@@ -397,24 +456,29 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
   }
 
   /**
-   * A lookup of a root: refreshes and counts a hit when live, counts a miss otherwise. A live root
-   * comes with the etag of the object its references belong to, or `null` when unbound.
+   * A lookup of a root: refreshes and counts a hit when live and matching `observedEtag` (when
+   * supplied), counts a miss otherwise without refreshing `roots.last_used_at`. Passing
+   * `observedEtag = null` records a miss for an object absent from R2.
    */
-  async use(kind: RootKind, name: string): Promise<RootLookup> {
+  async use(kind: RootKind, name: string, observedEtag?: string | null): Promise<RootLookup> {
     const row = this.ctx.storage.sql
       .exec<{ etag: string | null }>("SELECT etag FROM roots WHERE kind = ? AND name = ?", kind, name)
       .toArray()[0];
-    let live = row !== undefined;
-    if (!live && kind === "tree" && !this.isComplete()) {
-      // While indexing, a manifest uploaded before the ledger existed is live if it is in R2;
-      // indexing records its refs. Anything newer went through `publish`.
-      const head = await this.env.BUCKET.head(rootKey(kind, name));
-      live = head !== null && (head.uploaded?.getTime() ?? 0) < Number(this.meta("created_at") ?? "0");
+    let live = false;
+    if (observedEtag !== null) {
+      if (row !== undefined) {
+        live = observedEtag === undefined || row.etag === null || row.etag === observedEtag;
+      } else if (kind === "tree" && !this.isComplete()) {
+        // While indexing, a manifest uploaded before the ledger existed is live if it is in R2;
+        // indexing records its refs. Anything newer went through `publish`.
+        const head = await this.env.BUCKET.head(rootKey(kind, name));
+        live = head !== null && (head.uploaded?.getTime() ?? 0) < Number(this.meta("created_at") ?? "0");
+      }
     }
     const now = this.now();
     const tool = toolOf(kind, name);
     this.ctx.storage.transactionSync(() => {
-      if (live) {
+      if (live && row !== undefined) {
         this.ctx.storage.sql.exec(
           "UPDATE roots SET last_used_at = ?, hits = hits + 1 WHERE kind = ? AND name = ?",
           now,
@@ -458,7 +522,8 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
       logWarn({ message: "pre-existing manifest references missing blobs", name, missing: unknown.length });
       return;
     }
-    await this.publish("tree", name, body.byteLength, refs, etag);
+    if (this.rootExists("tree", name)) return;
+    await this.publish("tree", name, body.byteLength, refs, etag, { ifAbsent: true });
   }
 
 
@@ -542,9 +607,25 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
   private async runCollection(): Promise<CollectionRun> {
     const startedAt = this.now();
     const expired = this.expireRoots(startedAt);
-    // Root objects are deleted after their ledger rows: a lookup in between is already a miss.
-    const expiredKeys = expired.map((r) => rootKey(r.kind, r.name));
-    await mapInBatches(chunks(expiredKeys, R2_DELETE_BATCH), 4, (keys) => this.env.BUCKET.delete(keys));
+    // Root objects are deleted after their ledger rows: register them in `rootDeletions`
+    // synchronously so a concurrent re-publish of the same name waits until R2 deletion finishes,
+    // and skip any root that already has an active publish overwriting the key.
+    const expiredKeys = expired
+      .map((r) => rootKey(r.kind, r.name))
+      .filter((key) => !this.rootDeletions.has(key) && (this.activeRootPublishes.get(key) ?? 0) === 0);
+    if (expiredKeys.length > 0) {
+      let finishRoots!: () => void;
+      const doneRoots = new Promise<void>((resolve) => {
+        finishRoots = resolve;
+      });
+      for (const key of expiredKeys) this.rootDeletions.set(key, doneRoots);
+      try {
+        await mapInBatches(chunks(expiredKeys, R2_DELETE_BATCH), 4, (keys) => this.env.BUCKET.delete(keys));
+      } finally {
+        for (const key of expiredKeys) this.rootDeletions.delete(key);
+        finishRoots();
+      }
+    }
     const freedByRoots = expired.reduce((sum, r) => sum + r.bytes, 0);
     const swept = await this.sweepBlobs(startedAt);
     await this.sweepStaging(startedAt);
