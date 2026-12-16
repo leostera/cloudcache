@@ -869,3 +869,120 @@ fn read_u32(r: &mut impl Read) -> Result<u32> {
     r.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use nfsserve::nfs::filename3;
+    use nfsserve::vfs::NFSFileSystem;
+
+    use super::{Graft, IngestOptions, Manifest, ingest_dir_with_grafts};
+    use crate::blob_store::{BlobStore, HttpAuth};
+    use crate::vfs::CloudCacheFs;
+
+    fn fname(s: &str) -> filename3 {
+        filename3::from(s.as_bytes())
+    }
+
+    #[tokio::test]
+    async fn graft_under_existing_source_ancestor_dir_is_not_hidden_by_duplicate_inode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("node_modules");
+        // An ancestor directory of the graft point already exists inside source_dir.
+        fs::create_dir_all(src.join(".cloudcache-workspace/packages/old/node_modules")).unwrap();
+        fs::write(
+            src.join(".cloudcache-workspace/packages/old/node_modules/old.js"),
+            "export const old = 1;\n",
+        )
+        .unwrap();
+
+        let grafted_src = tmp.path().join("member-app-nm");
+        fs::create_dir_all(&grafted_src).unwrap();
+        fs::write(grafted_src.join("app.js"), "export const app = 2;\n").unwrap();
+
+        let grafts = vec![Graft {
+            at: PathBuf::from(".cloudcache-workspace/packages/app/node_modules"),
+            source: grafted_src,
+        }];
+        let store = tmp.path().join("store");
+        let manifest_path = tmp.path().join("tree.ccfs");
+        ingest_dir_with_grafts(
+            &src,
+            &grafts,
+            &store,
+            &manifest_path,
+            IngestOptions::DEFAULT,
+        )
+        .unwrap();
+
+        let manifest = Manifest::read_from_file(&manifest_path).unwrap();
+        // No parent directory may contain two entries with the same name.
+        let mut seen = HashSet::new();
+        for e in &manifest.entries {
+            if e.id == 1 {
+                continue;
+            }
+            assert!(
+                seen.insert((e.parent_id, e.name.clone())),
+                "duplicate manifest entry {:?} under parent {}",
+                String::from_utf8_lossy(&e.name),
+                e.parent_id
+            );
+        }
+
+        // The grafted member must be reachable when mounted in CloudCacheFs.
+        let blobs = Arc::new(
+            BlobStore::new(
+                tmp.path().join("cache"),
+                16 * 1024 * 1024,
+                None,
+                &HttpAuth::default(),
+            )
+            .unwrap(),
+        );
+        let vfs = CloudCacheFs::from_manifest(manifest, blobs, tmp.path().join("dirty")).unwrap();
+        let ws = vfs
+            .lookup(1, &fname(".cloudcache-workspace"))
+            .await
+            .unwrap();
+        let pkgs = vfs.lookup(ws, &fname("packages")).await.unwrap();
+        let app = vfs
+            .lookup(pkgs, &fname("app"))
+            .await
+            .expect("grafted member packages/app must not be hidden");
+        let nm = vfs.lookup(app, &fname("node_modules")).await.unwrap();
+        assert!(vfs.lookup(nm, &fname("app.js")).await.is_ok());
+    }
+
+    #[test]
+    fn graft_under_existing_non_directory_ancestor_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("node_modules");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join(".cloudcache-workspace"), "not a dir").unwrap();
+
+        let grafted_src = tmp.path().join("member-app-nm");
+        fs::create_dir_all(&grafted_src).unwrap();
+        fs::write(grafted_src.join("app.js"), "export const app = 2;\n").unwrap();
+
+        let grafts = vec![Graft {
+            at: PathBuf::from(".cloudcache-workspace/packages/app/node_modules"),
+            source: grafted_src,
+        }];
+        let res = ingest_dir_with_grafts(
+            &src,
+            &grafts,
+            &tmp.path().join("store"),
+            &tmp.path().join("tree.ccfs"),
+            IngestOptions::DEFAULT,
+        );
+        assert!(
+            res.is_err(),
+            "grafting beneath an existing regular file must fail"
+        );
+    }
+}
