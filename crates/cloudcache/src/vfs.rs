@@ -201,71 +201,28 @@ impl CloudCacheFs {
     }
 
     pub async fn commit_to_manifest(&self) -> Result<Manifest> {
-        let dirty_files: Vec<(u64, PathBuf)> = {
-            let tree = self.tree.read();
-            tree.inodes
-                .values()
-                .filter_map(|inode| inode.kind.dirty_path().map(|path| (inode.id, path.clone())))
-                .collect()
-        };
-
         let mut committed: HashMap<u64, (BlobHash, u64)> = HashMap::new();
-        for (id, path) in dirty_files {
-            let bytes = tokio::fs::read(&path).await?;
-            let size = bytes.len() as u64;
-            let hash = self.blobs.store_bytes(bytes).await?;
-            committed.insert(id, (hash, size));
-        }
-
-        let tree = self.tree.read();
-        let mut entries = Vec::with_capacity(tree.inodes.len());
-        let mut stack = vec![(1u64, 1u64, Vec::new())];
-        while let Some((id, parent_id, name)) = stack.pop() {
-            let Some(inode) = tree.inodes.get(&id) else {
-                continue;
-            };
-            let kind = match &inode.kind {
-                InodeKind::Dir { children } => {
-                    for (cname, &cid) in children {
-                        stack.push((cid, id, cname.clone()));
-                    }
-                    EntryKind::Dir
+        loop {
+            let pending: Vec<(u64, PathBuf)> = {
+                let tree = self.tree.read();
+                let missing = uncommitted_dirty(&tree, &committed);
+                if missing.is_empty() {
+                    return Ok(build_manifest(&tree, &committed));
                 }
-                InodeKind::File(FileBacking::Blob {
-                    blob_hash,
-                    encoding,
-                    blob_offset,
-                    size,
-                }) => EntryKind::File {
-                    blob_hash: *blob_hash,
-                    encoding: *encoding,
-                    blob_offset: *blob_offset,
-                    size: *size,
-                },
-                InodeKind::File(FileBacking::Dirty { .. }) => {
-                    let (blob_hash, size) = committed[&id];
-                    EntryKind::File {
-                        blob_hash,
-                        encoding: BlobEncoding::Raw,
-                        blob_offset: 0,
-                        size,
-                    }
-                }
-                InodeKind::Symlink { target } => EntryKind::Symlink {
-                    target: target.clone(),
-                },
+                missing
             };
-            entries.push(ManifestEntry {
-                id,
-                parent_id,
-                name,
-                mode: inode.mode,
-                mtime_secs: inode.mtime.seconds,
-                mtime_nanos: inode.mtime.nseconds,
-                kind,
-            });
+            for (id, path) in pending {
+                match tokio::fs::read(&path).await {
+                    Ok(bytes) => {
+                        let size = bytes.len() as u64;
+                        let hash = self.blobs.store_bytes(bytes).await?;
+                        committed.insert(id, (hash, size));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
-        Ok(Manifest { entries })
     }
 
     fn inode_attr(&self, inode: &Inode) -> fattr3 {
@@ -567,7 +524,15 @@ impl NFSFileSystem for CloudCacheFs {
         let existing_id = {
             let tree = self.tree.read();
             let dir = tree.inodes.get(&dirid).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-            dir.kind.children()?.get(&name).copied()
+            if let Some(&id) = dir.kind.children()?.get(&name) {
+                match tree.inodes.get(&id).map(|n| &n.kind) {
+                    Some(InodeKind::Dir { .. }) => return Err(nfsstat3::NFS3ERR_ISDIR),
+                    Some(InodeKind::Symlink { .. }) => return Err(nfsstat3::NFS3ERR_EXIST),
+                    Some(InodeKind::File(_)) | None => Some(id),
+                }
+            } else {
+                None
+            }
         };
 
         if let Some(id) = existing_id {
@@ -577,6 +542,12 @@ impl NFSFileSystem for CloudCacheFs {
                 .map_err(|_| nfsstat3::NFS3ERR_IO)?;
             let mut tree = self.tree.write();
             let inode = tree.inodes.get_mut(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+            if matches!(inode.kind, InodeKind::Dir { .. }) {
+                return Err(nfsstat3::NFS3ERR_ISDIR);
+            }
+            if matches!(inode.kind, InodeKind::Symlink { .. }) {
+                return Err(nfsstat3::NFS3ERR_EXIST);
+            }
             inode.kind = InodeKind::File(FileBacking::Dirty {
                 path: dirty_path,
                 size: 0,
@@ -585,40 +556,63 @@ impl NFSFileSystem for CloudCacheFs {
             return Ok((id, self.inode_attr(inode)));
         }
 
+        // Reserve an inode id and materialize its empty backing file on disk before exposing the
+        // entry in `tree`, so concurrent readers/committers never observe a missing dirty file.
         let (id, dirty_path) = {
             let mut tree = self.tree.write();
             let id = tree.next_id;
             tree.next_id += 1;
-            let dirty_path = self.dirty_path(id);
-            let now = now_nfstime();
-            tree.inodes.insert(
-                id,
-                Inode {
-                    id,
-                    parent_id: dirid,
-                    mode,
-                    mtime: now,
-                    kind: InodeKind::File(FileBacking::Dirty {
-                        path: dirty_path.clone(),
-                        size: 0,
-                    }),
-                },
-            );
-            let dir = tree.inodes.get_mut(&dirid).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-            if let InodeKind::Dir { children } = &mut dir.kind {
-                children.insert(name, id);
-                dir.mtime = now;
-            }
-            (id, dirty_path)
+            (id, self.dirty_path(id))
         };
-
         tokio::fs::write(&dirty_path, &[])
             .await
             .map_err(|_| nfsstat3::NFS3ERR_IO)?;
 
-        let tree = self.tree.read();
-        let inode = tree.inodes.get(&id).ok_or(nfsstat3::NFS3ERR_NOENT)?;
-        Ok((id, self.inode_attr(inode)))
+        let installed = {
+            let mut tree = self.tree.write();
+            let dir = tree.inodes.get(&dirid).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+            if let Some(&taken) = dir.kind.children()?.get(&name) {
+                let inode = tree.inodes.get(&taken).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+                match inode.kind {
+                    InodeKind::Dir { .. } => Err(nfsstat3::NFS3ERR_ISDIR),
+                    InodeKind::Symlink { .. } => Err(nfsstat3::NFS3ERR_EXIST),
+                    InodeKind::File(_) => Ok((taken, self.inode_attr(inode), false)),
+                }
+            } else {
+                let now = now_nfstime();
+                tree.inodes.insert(
+                    id,
+                    Inode {
+                        id,
+                        parent_id: dirid,
+                        mode,
+                        mtime: now,
+                        kind: InodeKind::File(FileBacking::Dirty {
+                            path: dirty_path.clone(),
+                            size: 0,
+                        }),
+                    },
+                );
+                if let Some(dir) = tree.inodes.get_mut(&dirid)
+                    && let InodeKind::Dir { children } = &mut dir.kind
+                {
+                    children.insert(name, id);
+                    dir.mtime = now;
+                }
+                Ok((id, self.inode_attr(&tree.inodes[&id]), true))
+            }
+        };
+        match installed {
+            Ok((fid, attr, true)) => Ok((fid, attr)),
+            Ok((fid, attr, false)) => {
+                let _ = tokio::fs::remove_file(&dirty_path).await;
+                Ok((fid, attr))
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&dirty_path).await;
+                Err(err)
+            }
+        }
     }
 
     async fn create_exclusive(
@@ -733,45 +727,73 @@ impl NFSFileSystem for CloudCacheFs {
         let to_name = to_filename.as_ref().to_vec();
         let replaced_dirty = {
             let mut tree = self.tree.write();
-            let moved_id = match tree.inodes.get_mut(&from_dirid) {
-                Some(Inode {
-                    kind: InodeKind::Dir { children },
-                    mtime,
-                    ..
-                }) => {
-                    *mtime = now_nfstime();
-                    children.remove(from_name).ok_or(nfsstat3::NFS3ERR_NOENT)?
-                }
-                Some(_) => return Err(nfsstat3::NFS3ERR_NOTDIR),
-                None => return Err(nfsstat3::NFS3ERR_NOENT),
-            };
+            let moved_id = tree
+                .inodes
+                .get(&from_dirid)
+                .ok_or(nfsstat3::NFS3ERR_NOENT)?
+                .kind
+                .children()?
+                .get(from_name)
+                .copied()
+                .ok_or(nfsstat3::NFS3ERR_NOENT)?;
+            let existing_id = tree
+                .inodes
+                .get(&to_dirid)
+                .ok_or(nfsstat3::NFS3ERR_NOENT)?
+                .kind
+                .children()?
+                .get(&to_name)
+                .copied();
 
-            let replaced_id = match tree.inodes.get_mut(&to_dirid) {
-                Some(Inode {
-                    kind: InodeKind::Dir { children },
-                    mtime,
-                    ..
-                }) => {
-                    *mtime = now_nfstime();
-                    children.insert(to_name, moved_id)
+            let moved_is_dir = matches!(
+                tree.inodes.get(&moved_id).map(|n| &n.kind),
+                Some(InodeKind::Dir { .. })
+            );
+            if moved_is_dir && is_within(&tree, to_dirid, moved_id) {
+                return Err(nfsstat3::NFS3ERR_INVAL);
+            }
+            if let Some(old_id) = existing_id {
+                if old_id == moved_id {
+                    return Ok(());
                 }
-                Some(_) => return Err(nfsstat3::NFS3ERR_NOTDIR),
-                None => return Err(nfsstat3::NFS3ERR_NOENT),
-            };
+                match (tree.inodes.get(&old_id).map(|n| &n.kind), moved_is_dir) {
+                    (Some(InodeKind::Dir { children }), true) if !children.is_empty() => {
+                        return Err(nfsstat3::NFS3ERR_NOTEMPTY);
+                    }
+                    (Some(InodeKind::Dir { .. }), false) => return Err(nfsstat3::NFS3ERR_ISDIR),
+                    (Some(InodeKind::Dir { .. }), true) => {}
+                    (_, true) => return Err(nfsstat3::NFS3ERR_NOTDIR),
+                    (_, false) => {}
+                }
+            }
 
+            let now = now_nfstime();
+            if let Some(Inode {
+                kind: InodeKind::Dir { children },
+                mtime,
+                ..
+            }) = tree.inodes.get_mut(&from_dirid)
+            {
+                children.remove(from_name);
+                *mtime = now;
+            }
+            if let Some(Inode {
+                kind: InodeKind::Dir { children },
+                mtime,
+                ..
+            }) = tree.inodes.get_mut(&to_dirid)
+            {
+                children.insert(to_name, moved_id);
+                *mtime = now;
+            }
             if let Some(moved) = tree.inodes.get_mut(&moved_id) {
                 moved.parent_id = to_dirid;
             }
-
-            if let Some(old_id) = replaced_id
-                && old_id != moved_id
-            {
+            existing_id.and_then(|old_id| {
                 tree.inodes
                     .remove(&old_id)
                     .and_then(|inode| inode.kind.dirty_path().cloned())
-            } else {
-                None
-            }
+            })
         };
 
         if let Some(p) = replaced_dirty {
@@ -866,6 +888,95 @@ impl NFSFileSystem for CloudCacheFs {
         match &inode.kind {
             InodeKind::Symlink { target } => Ok(target.as_slice().into()),
             InodeKind::Dir { .. } | InodeKind::File(_) => Err(nfsstat3::NFS3ERR_INVAL),
+        }
+    }
+}
+
+/// Dirty inodes reachable from the root that have not yet been stored in `committed`.
+fn uncommitted_dirty(
+    tree: &TreeState,
+    committed: &HashMap<u64, (BlobHash, u64)>,
+) -> Vec<(u64, PathBuf)> {
+    let mut missing = Vec::new();
+    let mut stack = vec![1u64];
+    while let Some(id) = stack.pop() {
+        let Some(inode) = tree.inodes.get(&id) else {
+            continue;
+        };
+        match &inode.kind {
+            InodeKind::Dir { children } => stack.extend(children.values().copied()),
+            InodeKind::File(FileBacking::Dirty { path, .. }) => {
+                if !committed.contains_key(&id) {
+                    missing.push((id, path.clone()));
+                }
+            }
+            InodeKind::File(FileBacking::Blob { .. }) | InodeKind::Symlink { .. } => {}
+        }
+    }
+    missing
+}
+
+/// Builds a manifest from `tree`, assuming every reachable dirty inode is in `committed`.
+fn build_manifest(tree: &TreeState, committed: &HashMap<u64, (BlobHash, u64)>) -> Manifest {
+    let mut entries = Vec::with_capacity(tree.inodes.len());
+    let mut stack = vec![(1u64, 1u64, Vec::new())];
+    while let Some((id, parent_id, name)) = stack.pop() {
+        let Some(inode) = tree.inodes.get(&id) else {
+            continue;
+        };
+        let kind = match &inode.kind {
+            InodeKind::Dir { children } => {
+                for (cname, &cid) in children {
+                    stack.push((cid, id, cname.clone()));
+                }
+                EntryKind::Dir
+            }
+            InodeKind::File(FileBacking::Blob {
+                blob_hash,
+                encoding,
+                blob_offset,
+                size,
+            }) => EntryKind::File {
+                blob_hash: *blob_hash,
+                encoding: *encoding,
+                blob_offset: *blob_offset,
+                size: *size,
+            },
+            InodeKind::File(FileBacking::Dirty { .. }) => {
+                let (blob_hash, size) = committed[&id];
+                EntryKind::File {
+                    blob_hash,
+                    encoding: BlobEncoding::Raw,
+                    blob_offset: 0,
+                    size,
+                }
+            }
+            InodeKind::Symlink { target } => EntryKind::Symlink {
+                target: target.clone(),
+            },
+        };
+        entries.push(ManifestEntry {
+            id,
+            parent_id,
+            name,
+            mode: inode.mode,
+            mtime_secs: inode.mtime.seconds,
+            mtime_nanos: inode.mtime.nseconds,
+            kind,
+        });
+    }
+    Manifest { entries }
+}
+
+/// True if `id` is `ancestor` or lies below it in `tree`.
+fn is_within(tree: &TreeState, mut id: u64, ancestor: u64) -> bool {
+    loop {
+        if id == ancestor {
+            return true;
+        }
+        match tree.inodes.get(&id) {
+            Some(node) if node.parent_id != id && id != 1 => id = node.parent_id,
+            Some(_) | None => return false,
         }
     }
 }
