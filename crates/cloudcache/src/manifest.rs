@@ -400,12 +400,34 @@ impl<'a> Ingest<'a> {
                 parent_id = id;
                 continue;
             }
-            let meta = if is_leaf { &graft_meta } else { root_meta };
+            let existing = if is_leaf {
+                None
+            } else {
+                let on_disk = source_dir.join(&at);
+                match fs::symlink_metadata(&on_disk) {
+                    Ok(md) if md.is_dir() => Some((on_disk, md)),
+                    Ok(_) => bail!(
+                        "graft ancestor {} is not a directory in {}",
+                        at.display(),
+                        source_dir.display()
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            let meta = match &existing {
+                Some((_, md)) => md,
+                None if is_leaf => &graft_meta,
+                None => root_meta,
+            };
             let id = self.allocate_id();
             let name = component.as_os_str().as_encoded_bytes().to_vec();
             self.entries
                 .push(entry_for(id, parent_id, name, meta, EntryKind::Dir));
             self.report.dir_count += 1;
+            if let Some((on_disk, _)) = existing {
+                self.path_to_id.insert(on_disk, id);
+            }
             virtual_dirs.insert(at.clone(), id);
             parent_id = id;
         }
@@ -420,6 +442,9 @@ impl<'a> Ingest<'a> {
         for entry in WalkDir::new(&root.source).follow_links(false).min_depth(1) {
             let entry = entry?;
             let path = entry.path();
+            if self.path_to_id.contains_key(path) {
+                continue;
+            }
             let parent = path.parent().context("entry missing parent")?;
             let parent_id = *self
                 .path_to_id
