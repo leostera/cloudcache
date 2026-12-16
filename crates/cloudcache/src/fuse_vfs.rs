@@ -19,7 +19,7 @@ use parking_lot::RwLock;
 use tokio::runtime::Handle;
 
 use crate::blob_store::{BlobStore, FileInBlob, read_file_range};
-use crate::manifest::{BlobEncoding, BlobHash, EntryKind, Manifest};
+use crate::manifest::{BlobEncoding, BlobHash, EntryKind, Manifest, ManifestEntry};
 use crate::vfs::FsStats;
 
 const TTL: Duration = Duration::from_secs(60);
@@ -58,7 +58,7 @@ struct FuseTree {
 }
 
 pub struct CloudCacheFuse {
-    tree: RwLock<FuseTree>,
+    tree: Arc<RwLock<FuseTree>>,
     blobs: Arc<BlobStore>,
     dirty_dir: PathBuf,
     cow_seq: AtomicU64,
@@ -136,10 +136,10 @@ impl CloudCacheFuse {
         // SAFETY: getuid and getgid take no arguments, touch no memory, and always succeed.
         let (uid, gid) = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
         Ok(Self {
-            tree: RwLock::new(FuseTree {
+            tree: Arc::new(RwLock::new(FuseTree {
                 nodes,
                 next_ino: max_id + 1,
-            }),
+            })),
             blobs,
             dirty_dir,
             cow_seq: AtomicU64::new(1),
@@ -728,6 +728,120 @@ impl FuseTree {
     }
 }
 
+/// Handle to commit a live FUSE mount's mutated tree into a [`Manifest`].
+pub struct FuseCommitter {
+    tree: Arc<RwLock<FuseTree>>,
+    blobs: Arc<BlobStore>,
+}
+
+impl std::fmt::Debug for FuseCommitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FuseCommitter").finish_non_exhaustive()
+    }
+}
+
+impl FuseCommitter {
+    pub async fn commit_to_manifest(&self) -> Result<Manifest> {
+        let mut committed: HashMap<u64, (BlobHash, u64)> = HashMap::new();
+        loop {
+            let pending: Vec<(u64, PathBuf)> = {
+                let tree = self.tree.read();
+                let missing = uncommitted_dirty_fuse(&tree, &committed);
+                if missing.is_empty() {
+                    return Ok(build_fuse_manifest(&tree, &committed));
+                }
+                missing
+            };
+            for (ino, path) in pending {
+                match tokio::fs::read(&path).await {
+                    Ok(bytes) => {
+                        let size = bytes.len() as u64;
+                        let hash = self.blobs.store_bytes(bytes).await?;
+                        committed.insert(ino, (hash, size));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+}
+
+fn uncommitted_dirty_fuse(
+    tree: &FuseTree,
+    committed: &HashMap<u64, (BlobHash, u64)>,
+) -> Vec<(u64, PathBuf)> {
+    let mut missing = Vec::new();
+    let mut stack = vec![1u64];
+    while let Some(ino) = stack.pop() {
+        let Some(node) = tree.nodes.get(&ino) else {
+            continue;
+        };
+        match &node.kind {
+            FuseNodeKind::Dir { children } => stack.extend(children.values().copied()),
+            FuseNodeKind::File(FuseBacking::Dirty { path, .. }) => {
+                if !committed.contains_key(&ino) {
+                    missing.push((ino, path.clone()));
+                }
+            }
+            FuseNodeKind::File(FuseBacking::Blob { .. }) | FuseNodeKind::Symlink { .. } => {}
+        }
+    }
+    missing
+}
+
+fn build_fuse_manifest(tree: &FuseTree, committed: &HashMap<u64, (BlobHash, u64)>) -> Manifest {
+    let mut entries = Vec::with_capacity(tree.nodes.len());
+    let mut stack = vec![(1u64, 1u64, Vec::new())];
+    while let Some((ino, parent_id, name)) = stack.pop() {
+        let Some(node) = tree.nodes.get(&ino) else {
+            continue;
+        };
+        let kind = match &node.kind {
+            FuseNodeKind::Dir { children } => {
+                for (cname, &cid) in children {
+                    stack.push((cid, ino, cname.clone()));
+                }
+                EntryKind::Dir
+            }
+            FuseNodeKind::File(FuseBacking::Blob {
+                blob_hash,
+                encoding,
+                blob_offset,
+                size,
+            }) => EntryKind::File {
+                blob_hash: *blob_hash,
+                encoding: *encoding,
+                blob_offset: *blob_offset,
+                size: *size,
+            },
+            FuseNodeKind::File(FuseBacking::Dirty { .. }) => {
+                let (blob_hash, size) = committed[&ino];
+                EntryKind::File {
+                    blob_hash,
+                    encoding: BlobEncoding::Raw,
+                    blob_offset: 0,
+                    size,
+                }
+            }
+            FuseNodeKind::Symlink { target } => EntryKind::Symlink {
+                target: target.clone(),
+            },
+        };
+        let mtime = node.mtime.duration_since(UNIX_EPOCH).unwrap_or_default();
+        entries.push(ManifestEntry {
+            id: ino,
+            parent_id,
+            name,
+            mode: node.mode,
+            mtime_secs: mtime.as_secs() as u32,
+            mtime_nanos: mtime.subsec_nanos(),
+            kind,
+        });
+    }
+    Manifest { entries }
+}
+
 pub fn mount_fuse(
     manifest: Manifest,
     blobs: Arc<BlobStore>,
@@ -735,8 +849,12 @@ pub fn mount_fuse(
     mountpoint: &Path,
     rt: Handle,
     stats: Arc<FsStats>,
-) -> Result<BackgroundSession> {
-    let fs = CloudCacheFuse::from_manifest(manifest, blobs, dirty_dir, rt, stats)?;
+) -> Result<(BackgroundSession, FuseCommitter)> {
+    let fs = CloudCacheFuse::from_manifest(manifest, blobs.clone(), dirty_dir, rt, stats)?;
+    let committer = FuseCommitter {
+        tree: fs.tree.clone(),
+        blobs,
+    };
     let options = vec![
         MountOption::FSName("cloudcache".to_owned()),
         // No AutoUnmount: through fusermount3 it implies allow_other, which needs
@@ -745,5 +863,5 @@ pub fn mount_fuse(
         // mounts a crashed daemon left behind.
     ];
     let session = fuser::spawn_mount2(fs, mountpoint, &options)?;
-    Ok(session)
+    Ok((session, committer))
 }

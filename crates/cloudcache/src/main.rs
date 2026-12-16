@@ -553,7 +553,7 @@ async fn run_mounted(args: RunArgs) -> Result<()> {
     let command_secs = t_cmd.elapsed().as_secs_f64();
 
     if let Some(out_manifest) = &args.save_manifest {
-        let committed = mounted.fs().commit_to_manifest().await?;
+        let committed = mounted.commit_to_manifest().await?;
         committed.write_to_file(out_manifest)?;
     }
     let fs_stats = mounted.stats();

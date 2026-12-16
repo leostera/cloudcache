@@ -42,6 +42,7 @@ enum MountBackend {
     #[cfg(target_os = "linux")]
     Fuse {
         _session: fuser::BackgroundSession,
+        committer: crate::fuse_vfs::FuseCommitter,
     },
 }
 
@@ -66,7 +67,7 @@ impl MountedTree {
         #[cfg(target_os = "linux")]
         if Path::new("/dev/fuse").exists() {
             let handle = tokio::runtime::Handle::current();
-            let session = crate::fuse_vfs::mount_fuse(
+            let (session, committer) = crate::fuse_vfs::mount_fuse(
                 manifest,
                 blobs,
                 dirty_dir.clone(),
@@ -78,7 +79,10 @@ impl MountedTree {
                 mountpoint,
                 dirty_dir,
                 fs,
-                backend: MountBackend::Fuse { _session: session },
+                backend: MountBackend::Fuse {
+                    _session: session,
+                    committer,
+                },
             });
         }
 
@@ -133,6 +137,15 @@ impl MountedTree {
         &self.fs
     }
 
+    /// Commits the mounted tree's current state (including any CoW mutations) to a [`Manifest`].
+    pub async fn commit_to_manifest(&self) -> Result<Manifest> {
+        match &self.backend {
+            MountBackend::Nfs { .. } => self.fs.commit_to_manifest().await,
+            #[cfg(target_os = "linux")]
+            MountBackend::Fuse { committer, .. } => committer.commit_to_manifest().await,
+        }
+    }
+
     pub fn stats(&self) -> FsStatsSnapshot {
         self.fs.stats.snapshot()
     }
@@ -144,7 +157,7 @@ impl MountedTree {
                 server_handle.abort();
             }
             #[cfg(target_os = "linux")]
-            MountBackend::Fuse { _session } => {
+            MountBackend::Fuse { _session, .. } => {
                 // Dropping an auto-unmount session only asks a helper to unmount later. Unmount
                 // first, so the mountpoint is free once this returns.
                 unmount_path(&self.mountpoint)?;
