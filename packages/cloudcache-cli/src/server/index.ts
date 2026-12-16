@@ -181,9 +181,11 @@ app.put("/api/b/:hash", async (c) => {
   const actual = toHex(blake3(body));
   if (actual !== hash) return c.text(`hash mismatch: expected ${hash}, got ${actual}`, 400);
   const l = ledger(c.env);
-  await l.beginUpload("b", hash);
+  const uploadGen = await l.beginUpload("b", hash);
   await c.env.BUCKET.put(blobKey({ ns: "b", hash }), body);
-  await l.finishUpload("b", hash, body.byteLength);
+  if (!(await l.finishUpload("b", hash, body.byteLength, uploadGen))) {
+    return c.text("upload conflicted with collection; retry", 409);
+  }
   return c.text("ok");
 });
 
@@ -232,13 +234,17 @@ app.post("/api/mp/:hash/:uploadId/complete", async (c) => {
     if (actual !== staged.hash) return c.text(`hash mismatch: expected ${staged.hash}, got ${actual}`, 400);
     const object = await c.env.BUCKET.get(staged.key);
     if (object === null) return c.text("upload vanished", 409);
+    const l = ledger(c.env);
+    const uploadGen = await l.beginUpload("b", staged.hash);
     // R2 needs a stream of known length; the copy is server-side within the Worker.
     const sized = new FixedLengthStream(object.size);
     await Promise.all([
       object.body.pipeTo(sized.writable),
       c.env.BUCKET.put(blobKey({ ns: "b", hash: staged.hash }), sized.readable),
     ]);
-    await ledger(c.env).finishUpload("b", staged.hash, object.size);
+    if (!(await l.finishUpload("b", staged.hash, object.size, uploadGen))) {
+      return c.text("upload conflicted with collection; retry", 409);
+    }
     return c.text("ok");
   } finally {
     await c.env.BUCKET.delete(staged.key);
@@ -287,7 +293,7 @@ app.put("/bazel/cas/:hash", async (c) => {
   const hash = c.req.param("hash");
   if (!HEX_64.test(hash)) return c.text("invalid hash", 400);
   const l = ledger(c.env);
-  await l.beginUpload("cas", hash);
+  const uploadGen = await l.beginUpload("cas", hash);
   let stored: R2ObjectLike | null;
   try {
     // R2 verifies the SHA-256 while streaming and stores nothing on mismatch.
@@ -296,7 +302,9 @@ app.put("/bazel/cas/:hash", async (c) => {
     return c.text(`rejected: ${String(error)}`, 400);
   }
   const size = stored?.size ?? Number(c.req.header("content-length") ?? "0");
-  await l.finishUpload("cas", hash, size);
+  if (!(await l.finishUpload("cas", hash, size, uploadGen))) {
+    return c.text("upload conflicted with collection; retry", 409);
+  }
   return c.body(null, 200);
 });
 

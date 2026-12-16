@@ -131,6 +131,7 @@ CREATE INDEX IF NOT EXISTS refs_by_blob ON refs (ns, hash);
 CREATE TABLE IF NOT EXISTS blobs (
   ns TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL, state TEXT NOT NULL,
   created_at INTEGER NOT NULL, seen_at INTEGER NOT NULL,
+  upload_gen INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (ns, hash)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS daily (
@@ -159,6 +160,10 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
       if (!columns.some((c) => c.name === "etag")) {
         // Ledgers from 0.3 and earlier: their roots stay unbound until republished.
         this.ctx.storage.sql.exec("ALTER TABLE roots ADD COLUMN etag TEXT");
+      }
+      const blobColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(blobs)").toArray();
+      if (!blobColumns.some((c) => c.name === "upload_gen")) {
+        this.ctx.storage.sql.exec("ALTER TABLE blobs ADD COLUMN upload_gen INTEGER NOT NULL DEFAULT 0");
       }
       if (this.meta("created_at") === null) {
         this.setMeta("created_at", String(Date.now()));
@@ -231,17 +236,27 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
     return missing;
   }
 
+  private nextUploadGen(): number {
+    const next = Number(this.meta("upload_gen") ?? "0") + 1;
+    this.setMeta("upload_gen", String(next));
+    return next;
+  }
+
   /**
-   * Before an upload's R2 put: waits for any in-flight deletion of the blob so the put lands after
-   * it, then marks the blob `uploading` (or refreshes it when already live).
+   * Before an upload's R2 put: waits until no deletion of this blob is in flight or persisted,
+   * then marks the blob `uploading` (or refreshes it when already live) and returns a fencing
+   * generation token that `finishUpload` validates before promoting the blob to `live`.
    */
-  async beginUpload(ns: BlobNamespace, hash: string): Promise<void> {
+  async beginUpload(ns: BlobNamespace, hash: string): Promise<number> {
     const key = blobKey({ ns, hash });
-    const inFlight = this.deletions.get(key);
-    if (inFlight) await inFlight;
-    if (this.blobRow(ns, hash)?.state === "deleting" && !this.deletions.has(key)) {
-      // A deletion left by a previous incarnation of this object: finish it before the put, and
-      // register it so a concurrent sweep does not issue another delete that could land later.
+    while (this.deletions.has(key) || this.blobRow(ns, hash)?.state === "deleting") {
+      const inFlight = this.deletions.get(key);
+      if (inFlight) {
+        await inFlight;
+        continue;
+      }
+      // A deletion left by a failed sweep or a previous incarnation of this object: finish it
+      // before the put, and register it so a concurrent sweep does not issue another delete.
       const finishing = this.env.BUCKET.delete(key).then(() => {
         this.ctx.storage.sql.exec("DELETE FROM blobs WHERE ns = ? AND hash = ? AND state = 'deleting'", ns, hash);
       });
@@ -251,37 +266,54 @@ export class CloudCacheLedger extends DurableObject<LedgerEnv> {
       } finally {
         this.deletions.delete(key);
       }
-    } else if (this.deletions.has(key)) {
-      await this.deletions.get(key);
     }
     const now = this.now();
-    this.ctx.storage.sql.exec(
-      `INSERT INTO blobs (ns, hash, bytes, state, created_at, seen_at) VALUES (?, ?, 0, 'uploading', ?, ?)
-       ON CONFLICT (ns, hash) DO UPDATE SET seen_at = excluded.seen_at`,
-      ns,
-      hash,
-      now,
-      now,
-    );
+    return this.ctx.storage.transactionSync(() => {
+      const existing = this.blobRow(ns, hash);
+      if (existing !== undefined) {
+        this.ctx.storage.sql.exec("UPDATE blobs SET seen_at = ? WHERE ns = ? AND hash = ?", now, ns, hash);
+        return existing.upload_gen;
+      }
+      const gen = this.nextUploadGen();
+      this.ctx.storage.sql.exec(
+        "INSERT INTO blobs (ns, hash, bytes, state, created_at, seen_at, upload_gen) VALUES (?, ?, 0, 'uploading', ?, ?, ?)",
+        ns,
+        hash,
+        now,
+        now,
+        gen,
+      );
+      return gen;
+    });
   }
 
-  /** After an upload's R2 put succeeded: the blob is live. */
-  finishUpload(ns: BlobNamespace, hash: string, bytes: number): void {
+  /**
+   * After an upload's R2 put succeeded: promotes the blob to `live` only if no deletion raced
+   * with this upload since `beginUpload` issued `uploadGen`. Returns `false` when the caller
+   * must retry (409 Conflict) rather than leaving a deleted blob marked `live`.
+   */
+  finishUpload(ns: BlobNamespace, hash: string, bytes: number, uploadGen?: number): boolean {
+    const key = blobKey({ ns, hash });
+    if (this.deletions.has(key)) return false;
     const now = this.now();
-    this.ctx.storage.sql.exec(
-      `INSERT INTO blobs (ns, hash, bytes, state, created_at, seen_at) VALUES (?, ?, ?, 'live', ?, ?)
-       ON CONFLICT (ns, hash) DO UPDATE SET bytes = excluded.bytes, state = 'live', seen_at = excluded.seen_at`,
-      ns,
-      hash,
-      bytes,
-      now,
-      now,
-    );
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.blobRow(ns, hash);
+      if (row === undefined || row.state === "deleting") return false;
+      if (uploadGen !== undefined && row.upload_gen !== uploadGen) return false;
+      this.ctx.storage.sql.exec(
+        "UPDATE blobs SET bytes = ?, state = 'live', seen_at = ? WHERE ns = ? AND hash = ? AND state != 'deleting'",
+        bytes,
+        now,
+        ns,
+        hash,
+      );
+      return true;
+    });
   }
 
-  private blobRow(ns: BlobNamespace, hash: string): { state: string } | undefined {
+  private blobRow(ns: BlobNamespace, hash: string): { state: string; upload_gen: number } | undefined {
     return this.ctx.storage.sql
-      .exec<{ state: string }>("SELECT state FROM blobs WHERE ns = ? AND hash = ?", ns, hash)
+      .exec<{ state: string; upload_gen: number }>("SELECT state, upload_gen FROM blobs WHERE ns = ? AND hash = ?", ns, hash)
       .toArray()[0];
   }
 
