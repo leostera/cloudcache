@@ -96,7 +96,22 @@ impl BlobStore {
                 continue;
             };
             if let Ok(meta) = entry.metadata() {
-                lru.insert(hash, meta.len(), Durability::InR2);
+                let durability = if unconfirmed_blob_path(&cache_dir, &hash).exists() {
+                    Durability::LocalOnly
+                } else {
+                    Durability::InR2
+                };
+                lru.insert(hash, meta.len(), durability);
+            }
+        }
+        let policy = if remote_url.is_some() {
+            EvictionPolicy::DurableOnly
+        } else {
+            EvictionPolicy::Any
+        };
+        if lru.total_bytes() > max_bytes {
+            for ev in lru.evict_over(max_bytes, None, policy) {
+                let _ = fs::remove_file(blob_path(&cache_dir, &ev.hash));
             }
         }
         let http = build_http_client(64, auth)?;
@@ -122,6 +137,10 @@ impl BlobStore {
 
     pub fn path_for(&self, hash: &BlobHash) -> PathBuf {
         blob_path(&self.cache_dir, hash)
+    }
+
+    fn unconfirmed_path(&self, hash: &BlobHash) -> PathBuf {
+        unconfirmed_blob_path(&self.cache_dir, hash)
     }
 
     fn try_local_hit(&self, hash: BlobHash, local_path: &Path, pin: bool) -> bool {
@@ -215,6 +234,7 @@ impl BlobStore {
         };
         let local_size = local_bytes.len() as u64;
         self.write_local_blob(&local_path, &local_bytes).await?;
+        let _ = tokio::fs::remove_file(self.unconfirmed_path(&hash)).await;
 
         self.stats.remote_fetches.fetch_add(1, Ordering::Relaxed);
         self.stats
@@ -253,13 +273,14 @@ impl BlobStore {
         }
         let blob_hash = file.blob;
         let path = self.ensure_local_pinned(blob_hash, file.encoding).await?;
-        let _guard = UnpinGuard {
-            lru: &self.lru,
-            hash: blob_hash,
-        };
+        let mut guard = UnpinGuard::new(&self.lru, blob_hash);
         let to_read = (file.size - offset).min(u64::from(count)) as usize;
         let abs_offset = file.blob_offset + offset;
-        tokio::task::spawn_blocking(move || read_exact_slice(&path, abs_offset, to_read)).await?
+        let result =
+            tokio::task::spawn_blocking(move || read_exact_slice(&path, abs_offset, to_read))
+                .await?;
+        self.finish_pinned_read(&mut guard).await;
+        result
     }
 
     /// Copies a file's bytes out of its backing blob to `dest`, pinning the blob against
@@ -270,26 +291,35 @@ impl BlobStore {
             return Ok(());
         }
         let path = self.ensure_local_pinned(file.blob, file.encoding).await?;
-        let _guard = UnpinGuard {
-            lru: &self.lru,
-            hash: file.blob,
-        };
-        let whole_blob = file.blob_offset == 0
-            && tokio::fs::metadata(&path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0)
-                == file.size;
-        if whole_blob {
-            tokio::fs::copy(&path, dest).await?;
-            return Ok(());
+        let mut guard = UnpinGuard::new(&self.lru, file.blob);
+        let copy_result: Result<()> = async {
+            let whole_blob = file.blob_offset == 0
+                && tokio::fs::metadata(&path)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+                    == file.size;
+            if whole_blob {
+                tokio::fs::copy(&path, dest).await?;
+                return Ok(());
+            }
+            let bytes = tokio::task::spawn_blocking(move || {
+                read_exact_slice(&path, file.blob_offset, file.size as usize)
+            })
+            .await??;
+            tokio::fs::write(dest, &bytes).await?;
+            Ok(())
         }
-        let bytes = tokio::task::spawn_blocking(move || {
-            read_exact_slice(&path, file.blob_offset, file.size as usize)
-        })
-        .await??;
-        tokio::fs::write(dest, &bytes).await?;
-        Ok(())
+        .await;
+        self.finish_pinned_read(&mut guard).await;
+        copy_result
+    }
+
+    async fn finish_pinned_read(&self, guard: &mut UnpinGuard<'_>) {
+        let to_remove = guard.unpin_and_evict(self.max_bytes, self.eviction_policy());
+        if !to_remove.is_empty() {
+            self.remove_evicted(to_remove).await;
+        }
     }
 
     async fn ensure_local_pinned(&self, hash: BlobHash, encoding: BlobEncoding) -> Result<PathBuf> {
@@ -300,15 +330,25 @@ impl BlobStore {
         let hash = BlobHash(*blake3::hash(&bytes).as_bytes());
         let size = bytes.len() as u64;
         let local_path = self.path_for(&hash);
+        let unconfirmed_path = self.unconfirmed_path(&hash);
         let to_remove = {
             let _guard = self.inflight.lock(hash).await;
+            let already_confirmed = local_path.exists()
+                && !unconfirmed_path.exists()
+                && self.lru.lock().is_confirmed_in_r2(&hash);
+            if self.eviction_policy() == EvictionPolicy::DurableOnly && !already_confirmed {
+                if let Some(p) = unconfirmed_path.parent() {
+                    tokio::fs::create_dir_all(p).await?;
+                }
+                tokio::fs::write(&unconfirmed_path, b"").await?;
+            }
             if !local_path.exists() {
                 self.write_local_blob(&local_path, &bytes).await?;
             }
             // Until it is uploaded, a blob written here exists only here (when there is a remote).
             let durability = match self.eviction_policy() {
-                EvictionPolicy::DurableOnly => Durability::LocalOnly,
-                EvictionPolicy::Any => Durability::InR2,
+                EvictionPolicy::DurableOnly if !already_confirmed => Durability::LocalOnly,
+                EvictionPolicy::DurableOnly | EvictionPolicy::Any => Durability::InR2,
             };
             let mut lru = self.lru.lock();
             lru.insert(hash, size, durability);
@@ -326,6 +366,8 @@ impl BlobStore {
                     this.stats.uploads.fetch_add(1, Ordering::Relaxed);
                     this.stats.uploaded_bytes.fetch_add(size, Ordering::Relaxed);
                     let to_remove = {
+                        let _guard = this.inflight.lock(hash).await;
+                        let _ = tokio::fs::remove_file(this.unconfirmed_path(&hash)).await;
                         let mut lru = this.lru.lock();
                         lru.mark_confirmed_in_r2(hash);
                         lru.evict_over(this.max_bytes, None, EvictionPolicy::DurableOnly)
@@ -372,14 +414,45 @@ impl BlobStore {
     }
 }
 
+fn unconfirmed_blob_path(cache_dir: &Path, hash: &BlobHash) -> PathBuf {
+    blob_path(cache_dir, hash).with_extension("unconfirmed")
+}
+
 struct UnpinGuard<'a> {
     lru: &'a Mutex<LruState>,
     hash: BlobHash,
+    active: bool,
+}
+
+impl<'a> UnpinGuard<'a> {
+    fn new(lru: &'a Mutex<LruState>, hash: BlobHash) -> Self {
+        Self {
+            lru,
+            hash,
+            active: true,
+        }
+    }
+
+    fn unpin_and_evict(&mut self, max_bytes: u64, policy: EvictionPolicy) -> Vec<Evicted> {
+        if !self.active {
+            return Vec::new();
+        }
+        self.active = false;
+        let mut lru = self.lru.lock();
+        lru.unpin(self.hash);
+        if lru.total_bytes() > max_bytes {
+            lru.evict_over(max_bytes, None, policy)
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 impl Drop for UnpinGuard<'_> {
     fn drop(&mut self) {
-        self.lru.lock().unpin(self.hash);
+        if self.active {
+            self.lru.lock().unpin(self.hash);
+        }
     }
 }
 

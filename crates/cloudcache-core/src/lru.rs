@@ -84,6 +84,20 @@ impl LruState {
         self.entries.contains_key(hash)
     }
 
+    pub fn is_confirmed_in_r2(&self, hash: &BlobHash) -> bool {
+        self.confirmed_in_r2.contains(hash)
+    }
+
+    fn compact_queue_if_needed(&mut self) {
+        if self.queue.len() > self.entries.len().max(64) * 4 {
+            self.queue.retain(|u| {
+                self.entries
+                    .get(&u.hash)
+                    .is_some_and(|e| e.generation == u.generation)
+            });
+        }
+    }
+
     pub fn touch(&mut self, hash: &BlobHash) -> bool {
         if let Some(entry) = self.entries.get_mut(hash) {
             let g = self.next_gen;
@@ -93,6 +107,7 @@ impl LruState {
                 hash: *hash,
                 generation: g,
             });
+            self.compact_queue_if_needed();
             true
         } else {
             false
@@ -106,17 +121,27 @@ impl LruState {
             size,
             generation: g,
         };
-        if let Some(old) = self.entries.insert(hash, entry) {
+        let existed = if let Some(old) = self.entries.insert(hash, entry) {
             self.total_bytes = self.total_bytes.saturating_sub(old.size);
-        }
+            true
+        } else {
+            false
+        };
         self.total_bytes += size;
-        if durability == Durability::InR2 {
-            self.confirmed_in_r2.insert(hash);
+        match durability {
+            Durability::InR2 => {
+                self.confirmed_in_r2.insert(hash);
+            }
+            Durability::LocalOnly if !existed => {
+                self.confirmed_in_r2.remove(&hash);
+            }
+            Durability::LocalOnly => {}
         }
         self.queue.push_back(Use {
             hash,
             generation: g,
         });
+        self.compact_queue_if_needed();
     }
 
     pub fn mark_confirmed_in_r2(&mut self, hash: BlobHash) {
@@ -165,6 +190,7 @@ impl LruState {
                 continue;
             }
             self.entries.remove(&hash);
+            self.confirmed_in_r2.remove(&hash);
             self.total_bytes = self.total_bytes.saturating_sub(entry.size);
             evicted.push(Evicted {
                 hash,
