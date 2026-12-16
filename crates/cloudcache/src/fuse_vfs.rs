@@ -18,7 +18,7 @@ use fuser::{
 use parking_lot::RwLock;
 use tokio::runtime::Handle;
 
-use crate::blob_store::{BlobStore, FileInBlob, read_exact_slice, read_file_range};
+use crate::blob_store::{BlobStore, FileInBlob, read_file_range};
 use crate::manifest::{BlobEncoding, BlobHash, EntryKind, Manifest};
 use crate::vfs::FsStats;
 
@@ -200,16 +200,19 @@ impl CloudCacheFuse {
         let (blob_hash, encoding, blob_offset, size) = backing;
         let seq = self.cow_seq.fetch_add(1, Ordering::Relaxed);
         let tmp = self.dirty_dir.join(format!("{ino}.cow.{seq}"));
-        if size == 0 {
-            fs::write(&tmp, []).map_err(|_| libc::EIO)?;
-        } else {
-            let src = self
-                .rt
-                .block_on(self.blobs.ensure_local(blob_hash, encoding))
-                .map_err(|_| libc::EIO)?;
-            let bytes =
-                read_exact_slice(&src, blob_offset, size as usize).map_err(|_| libc::EIO)?;
-            fs::write(&tmp, &bytes).map_err(|_| libc::EIO)?;
+        let file = FileInBlob {
+            blob: blob_hash,
+            encoding,
+            blob_offset,
+            size,
+        };
+        if self
+            .rt
+            .block_on(self.blobs.copy_file_to(file, &tmp))
+            .is_err()
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(libc::EIO);
         }
         let dst = self.dirty_dir.join(format!("{ino}"));
         let mut tree = self.tree.write();

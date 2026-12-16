@@ -15,7 +15,7 @@ use nfsserve::nfs::{
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use parking_lot::{Mutex, RwLock};
 
-use crate::blob_store::{BlobStore, FileInBlob, read_exact_slice, read_file_range};
+use crate::blob_store::{BlobStore, FileInBlob, read_file_range};
 use crate::manifest::{BlobEncoding, BlobHash, EntryKind, Manifest, ManifestEntry};
 
 #[derive(Debug, Default)]
@@ -341,31 +341,10 @@ impl CloudCacheFs {
 
     /// Writes a file's current contents from its blob to `dest`.
     async fn copy_out(&self, file: FileInBlob, dest: &Path) -> Result<(), nfsstat3> {
-        let io = |_| nfsstat3::NFS3ERR_IO;
-        if file.size == 0 {
-            return tokio::fs::write(dest, &[]).await.map_err(io);
-        }
-        let src = self
-            .blobs
-            .ensure_local(file.blob, file.encoding)
+        self.blobs
+            .copy_file_to(file, dest)
             .await
-            .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-        let whole_blob = file.blob_offset == 0
-            && tokio::fs::metadata(&src)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0)
-                == file.size;
-        if whole_blob {
-            return tokio::fs::copy(&src, dest).await.map(|_| ()).map_err(io);
-        }
-        let bytes = tokio::task::spawn_blocking(move || {
-            read_exact_slice(&src, file.blob_offset, file.size as usize)
-        })
-        .await
-        .map_err(|_| nfsstat3::NFS3ERR_IO)?
-        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-        tokio::fs::write(dest, &bytes).await.map_err(io)
+            .map_err(|_| nfsstat3::NFS3ERR_IO)
     }
 
     /// Makes the copy at `tmp` the inode's dirty file, unless a concurrent write got there first.

@@ -65,6 +65,7 @@ pub struct BlobStore {
     http: reqwest::Client,
     lru: Mutex<LruState>,
     inflight: Singleflight<BlobHash>,
+    tmp_seq: AtomicU64,
     pub stats: CacheStats,
 }
 
@@ -106,6 +107,7 @@ impl BlobStore {
             http,
             lru: Mutex::new(lru),
             inflight: Singleflight::new(),
+            tmp_seq: AtomicU64::new(0),
             stats: CacheStats::default(),
         })
     }
@@ -122,18 +124,38 @@ impl BlobStore {
         blob_path(&self.cache_dir, hash)
     }
 
-    pub async fn ensure_local(&self, hash: BlobHash, encoding: BlobEncoding) -> Result<PathBuf> {
-        let local_path = self.path_for(&hash);
-        if self.lru.lock().touch(&hash) && local_path.exists() {
+    fn try_local_hit(&self, hash: BlobHash, local_path: &Path, pin: bool) -> bool {
+        let mut lru = self.lru.lock();
+        if lru.touch(&hash) && local_path.exists() {
+            if pin {
+                lru.pin(hash);
+            }
             self.stats.local_hits.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    pub async fn ensure_local(&self, hash: BlobHash, encoding: BlobEncoding) -> Result<PathBuf> {
+        self.ensure_local_inner(hash, encoding, false).await
+    }
+
+    async fn ensure_local_inner(
+        &self,
+        hash: BlobHash,
+        encoding: BlobEncoding,
+        pin: bool,
+    ) -> Result<PathBuf> {
+        let local_path = self.path_for(&hash);
+        if self.try_local_hit(hash, &local_path, pin) {
             return Ok(local_path);
         }
 
-        // Singleflight per blob/pack hash so concurrent NFS reads don't stampede remote.
-        let _guard = self.inflight.lock(hash).await;
+        // Singleflight per blob/pack hash so concurrent reads don't stampede remote and never
+        // race with a lagging eviction unlink of the same hash.
+        let guard = self.inflight.lock(hash).await;
 
-        if self.lru.lock().touch(&hash) && local_path.exists() {
-            self.stats.local_hits.fetch_add(1, Ordering::Relaxed);
+        if self.try_local_hit(hash, &local_path, pin) {
             return Ok(local_path);
         }
 
@@ -202,8 +224,13 @@ impl BlobStore {
         let to_remove = {
             let mut lru = self.lru.lock();
             lru.insert(hash, local_size, Durability::InR2);
+            if pin {
+                lru.pin(hash);
+            }
             lru.evict_over(self.max_bytes, Some(hash), self.eviction_policy())
         };
+        // Release `hash` before acquiring per-hash locks in `remove_evicted` (prevents AB/BA deadlock).
+        drop(guard);
         self.remove_evicted(to_remove).await;
 
         Ok(local_path)
@@ -226,15 +253,6 @@ impl BlobStore {
         }
         let blob_hash = file.blob;
         let path = self.ensure_local_pinned(blob_hash, file.encoding).await?;
-        struct UnpinGuard<'a> {
-            lru: &'a Mutex<LruState>,
-            hash: BlobHash,
-        }
-        impl Drop for UnpinGuard<'_> {
-            fn drop(&mut self) {
-                self.lru.lock().unpin(self.hash);
-            }
-        }
         let _guard = UnpinGuard {
             lru: &self.lru,
             hash: blob_hash,
@@ -244,39 +262,54 @@ impl BlobStore {
         tokio::task::spawn_blocking(move || read_exact_slice(&path, abs_offset, to_read)).await?
     }
 
+    /// Copies a file's bytes out of its backing blob to `dest`, pinning the blob against
+    /// concurrent LRU eviction for the duration of the copy.
+    pub async fn copy_file_to(&self, file: FileInBlob, dest: &Path) -> Result<()> {
+        if file.size == 0 {
+            tokio::fs::write(dest, &[]).await?;
+            return Ok(());
+        }
+        let path = self.ensure_local_pinned(file.blob, file.encoding).await?;
+        let _guard = UnpinGuard {
+            lru: &self.lru,
+            hash: file.blob,
+        };
+        let whole_blob = file.blob_offset == 0
+            && tokio::fs::metadata(&path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0)
+                == file.size;
+        if whole_blob {
+            tokio::fs::copy(&path, dest).await?;
+            return Ok(());
+        }
+        let bytes = tokio::task::spawn_blocking(move || {
+            read_exact_slice(&path, file.blob_offset, file.size as usize)
+        })
+        .await??;
+        tokio::fs::write(dest, &bytes).await?;
+        Ok(())
+    }
+
     async fn ensure_local_pinned(&self, hash: BlobHash, encoding: BlobEncoding) -> Result<PathBuf> {
-        let local_path = self.path_for(&hash);
-        {
-            let mut lru = self.lru.lock();
-            if lru.touch(&hash) && local_path.exists() {
-                lru.pin(hash);
-                self.stats.local_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(local_path);
-            }
-        }
-        loop {
-            let path = self.ensure_local(hash, encoding).await?;
-            let mut lru = self.lru.lock();
-            if lru.touch(&hash) && path.exists() {
-                lru.pin(hash);
-                return Ok(path);
-            }
-        }
+        self.ensure_local_inner(hash, encoding, true).await
     }
 
     pub async fn store_bytes(self: &Arc<Self>, bytes: Vec<u8>) -> Result<BlobHash> {
         let hash = BlobHash(*blake3::hash(&bytes).as_bytes());
         let size = bytes.len() as u64;
         let local_path = self.path_for(&hash);
-        if !local_path.exists() {
-            self.write_local_blob(&local_path, &bytes).await?;
-        }
-        // Until it is uploaded, a blob written here exists only here (when there is a remote).
-        let durability = match self.eviction_policy() {
-            EvictionPolicy::DurableOnly => Durability::LocalOnly,
-            EvictionPolicy::Any => Durability::InR2,
-        };
         let to_remove = {
+            let _guard = self.inflight.lock(hash).await;
+            if !local_path.exists() {
+                self.write_local_blob(&local_path, &bytes).await?;
+            }
+            // Until it is uploaded, a blob written here exists only here (when there is a remote).
+            let durability = match self.eviction_policy() {
+                EvictionPolicy::DurableOnly => Durability::LocalOnly,
+                EvictionPolicy::Any => Durability::InR2,
+            };
             let mut lru = self.lru.lock();
             lru.insert(hash, size, durability);
             lru.evict_over(self.max_bytes, Some(hash), self.eviction_policy())
@@ -306,6 +339,12 @@ impl BlobStore {
 
     async fn remove_evicted(&self, evicted: Vec<Evicted>) {
         for ev in evicted {
+            // Serialize with concurrent fetch/write on this hash and skip unlinking if another
+            // task already re-inserted it into the LRU before we reached this entry.
+            let _guard = self.inflight.lock(ev.hash).await;
+            if self.lru.lock().contains(&ev.hash) {
+                continue;
+            }
             let p = self.path_for(&ev.hash);
             let _ = tokio::fs::remove_file(&p).await;
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
@@ -319,10 +358,28 @@ impl BlobStore {
         if let Some(p) = path.parent() {
             tokio::fs::create_dir_all(p).await?;
         }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        tokio::fs::write(&tmp, bytes).await?;
-        tokio::fs::rename(&tmp, path).await?;
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        if let Err(err) = tokio::fs::write(&tmp, bytes).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err.into());
+        }
+        if let Err(err) = tokio::fs::rename(&tmp, path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err.into());
+        }
         Ok(())
+    }
+}
+
+struct UnpinGuard<'a> {
+    lru: &'a Mutex<LruState>,
+    hash: BlobHash,
+}
+
+impl Drop for UnpinGuard<'_> {
+    fn drop(&mut self) {
+        self.lru.lock().unpin(self.hash);
     }
 }
 
