@@ -891,3 +891,156 @@ fn current_owner() -> Owner {
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     Owner { uid, gid }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nfsserve::nfs::{filename3, ftype3, nfsstat3, sattr3};
+    use nfsserve::vfs::NFSFileSystem;
+
+    use super::CloudCacheFs;
+    use crate::blob_store::{BlobStore, HttpAuth};
+    use crate::manifest::Manifest;
+
+    fn fname(s: &str) -> filename3 {
+        filename3::from(s.as_bytes())
+    }
+
+    fn make_fs() -> (tempfile::TempDir, CloudCacheFs) {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(
+            BlobStore::new(
+                dir.path().join("cache"),
+                16 * 1024 * 1024,
+                None,
+                &HttpAuth::default(),
+            )
+            .unwrap(),
+        );
+        let fs =
+            CloudCacheFs::from_manifest(Manifest::empty_root(), blobs, dir.path().join("dirty"))
+                .unwrap();
+        (dir, fs)
+    }
+
+    #[tokio::test]
+    async fn failed_rename_preserves_source_entry() {
+        let (_dir, fs) = make_fs();
+        let (src_dir, _) = fs.mkdir(1, &fname("src")).await.unwrap();
+        let (fid, _) = fs
+            .create(src_dir, &fname("keep.txt"), sattr3::default())
+            .await
+            .unwrap();
+        fs.write(fid, 0, b"important").await.unwrap();
+
+        let err = fs
+            .rename(src_dir, &fname("keep.txt"), 999_999, &fname("dst.txt"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, nfsstat3::NFS3ERR_NOENT));
+        assert_eq!(
+            fs.lookup(src_dir, &fname("keep.txt")).await.unwrap(),
+            fid,
+            "source file must remain after a failed rename"
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_enforces_nonempty_dir_type_matching_and_no_cycles() {
+        let (_dir, fs) = make_fs();
+        let (a, _) = fs.mkdir(1, &fname("a")).await.unwrap();
+        let (b, _) = fs.mkdir(1, &fname("b")).await.unwrap();
+        let (child, _) = fs
+            .create(b, &fname("inside.txt"), sattr3::default())
+            .await
+            .unwrap();
+        fs.write(child, 0, b"data").await.unwrap();
+
+        // Replacing a non-empty directory must fail with NFS3ERR_NOTEMPTY.
+        let res = fs.rename(1, &fname("a"), 1, &fname("b")).await;
+        assert!(
+            matches!(res, Err(nfsstat3::NFS3ERR_NOTEMPTY)),
+            "expected NFS3ERR_NOTEMPTY, got {res:?}"
+        );
+        assert_eq!(fs.lookup(b, &fname("inside.txt")).await.unwrap(), child);
+
+        // Moving a directory into its own descendant must fail (no parent cycle).
+        let (sub, _) = fs.mkdir(a, &fname("sub")).await.unwrap();
+        let cycle = fs.rename(1, &fname("a"), sub, &fname("loop")).await;
+        assert!(
+            matches!(cycle, Err(nfsstat3::NFS3ERR_INVAL)),
+            "expected NFS3ERR_INVAL for directory cycle, got {cycle:?}"
+        );
+        assert_eq!(fs.lookup(1, &fname("a")).await.unwrap(), a);
+
+        // Replacing a directory with a regular file must fail with NFS3ERR_ISDIR.
+        let (f, _) = fs
+            .create(1, &fname("file.txt"), sattr3::default())
+            .await
+            .unwrap();
+        let over_dir = fs.rename(1, &fname("file.txt"), 1, &fname("b")).await;
+        assert!(
+            matches!(over_dir, Err(nfsstat3::NFS3ERR_ISDIR)),
+            "expected NFS3ERR_ISDIR, got {over_dir:?}"
+        );
+        assert_eq!(fs.lookup(1, &fname("file.txt")).await.unwrap(), f);
+    }
+
+    #[tokio::test]
+    async fn create_never_overwrites_existing_directory() {
+        let (_dir, fs) = make_fs();
+        let (dir_id, _) = fs.mkdir(1, &fname("pkg")).await.unwrap();
+        let (child, _) = fs
+            .create(dir_id, &fname("index.js"), sattr3::default())
+            .await
+            .unwrap();
+
+        let res = fs.create(1, &fname("pkg"), sattr3::default()).await;
+        assert!(
+            matches!(res, Err(nfsstat3::NFS3ERR_ISDIR)),
+            "create over existing directory must return NFS3ERR_ISDIR, got {res:?}"
+        );
+        let attr = fs.getattr(dir_id).await.unwrap();
+        assert!(matches!(attr.ftype, ftype3::NF3DIR));
+        assert_eq!(fs.lookup(dir_id, &fname("index.js")).await.unwrap(), child);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn commit_to_manifest_does_not_panic_under_concurrent_writes() {
+        let (_dir, fs) = make_fs();
+        for i in 0..32usize {
+            let (fid, _) = fs
+                .create(1, &fname(&format!("seed_{i}.txt")), sattr3::default())
+                .await
+                .unwrap();
+            fs.write(fid, 0, &vec![0x61u8; 8192]).await.unwrap();
+        }
+
+        let writer_fs = fs.clone();
+        let writer = tokio::spawn(async move {
+            for i in 0..64usize {
+                let (fid, _) = writer_fs
+                    .create(1, &fname(&format!("new_{i}.txt")), sattr3::default())
+                    .await
+                    .unwrap();
+                writer_fs.write(fid, 0, b"concurrent").await.unwrap();
+            }
+        });
+
+        let commit_fs = fs.clone();
+        let committer = tokio::spawn(async move {
+            for _ in 0..8 {
+                commit_fs
+                    .commit_to_manifest()
+                    .await
+                    .expect("commit_to_manifest must succeed");
+            }
+        });
+
+        writer.await.unwrap();
+        committer
+            .await
+            .expect("commit_to_manifest must not panic under concurrent writes");
+    }
+}
