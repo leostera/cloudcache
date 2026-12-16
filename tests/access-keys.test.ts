@@ -63,6 +63,54 @@ describe("Access key fetching", () => {
     }
   });
 
+  test("failed refresh on unknown kid or after TTL backs off instead of hammering certs", async () => {
+    const issuer = accessIssuer("backoff-storm.cloudflareaccess.com");
+    const certs = certsServer(issuer.jwks);
+    const config = { teamDomain: issuer.teamDomain, aud: issuer.aud };
+    const start = Date.now();
+    const at = (ms: number, kid?: string) => {
+      const tok = issuer.token({ nbf: Math.floor(ms / 1000), exp: Math.floor(ms / 1000) + 600 });
+      if (kid === undefined) return tok;
+      const parts = tok.split(".");
+      const hdr = Buffer.from(JSON.stringify({ alg: "RS256", kid })).toString("base64url");
+      return `${hdr}.${parts[1]}.${parts[2]}`;
+    };
+
+    expect(await verifyAccessJwt(at(start), config, certs.fetchFn, start)).not.toBeNull();
+    expect(certs.calls()).toBe(1);
+
+    certs.fail(true);
+    // Case A: Unknown kid after REFETCH_MIN_MS while still within KEYS_TTL_MS triggers one
+    // failed fetch and must back off for REFETCH_MIN_MS on subsequent unknown-kid requests.
+    const t1 = start + 35_000;
+    expect(await verifyAccessJwt(at(t1, "unknown-1"), config, certs.fetchFn, t1)).toBeNull();
+    expect(certs.calls()).toBe(2);
+    expect(await verifyAccessJwt(at(t1 + 1000, "unknown-2"), config, certs.fetchFn, t1 + 1000)).toBeNull();
+    expect(certs.calls()).toBe(2);
+
+    // Case B: After KEYS_TTL_MS expires, an unknown kid must NOT trigger two fetches in the
+    // same request or bypass backoff on the next request.
+    const t2 = start + 2 * HOUR;
+    expect(await verifyAccessJwt(at(t2, "unknown-3"), config, certs.fetchFn, t2)).toBeNull();
+    expect(certs.calls()).toBe(3);
+    expect(await verifyAccessJwt(at(t2 + 1000, "unknown-4"), config, certs.fetchFn, t2 + 1000)).toBeNull();
+    expect(certs.calls()).toBe(3);
+  });
+
+  test("an empty JWKS response does not wipe valid cached keys", async () => {
+    const issuer = accessIssuer("empty-jwks.cloudflareaccess.com");
+    let returnEmpty = false;
+    const fetchFn: FetchLike = async () => Response.json(returnEmpty ? { keys: [] } : issuer.jwks);
+    const config = { teamDomain: issuer.teamDomain, aud: issuer.aud };
+    const start = Date.now();
+    const at = (ms: number) => issuer.token({ nbf: Math.floor(ms / 1000), exp: Math.floor(ms / 1000) + 600 });
+
+    expect(await verifyAccessJwt(at(start), config, fetchFn, start)).not.toBeNull();
+    returnEmpty = true;
+    const later = start + 2 * HOUR;
+    expect(await verifyAccessJwt(at(later), config, fetchFn, later)).not.toBeNull();
+  });
+
   test("no keys at all is AccessKeysUnavailable, not an unauthorized token", async () => {
     const issuer = accessIssuer("down.cloudflareaccess.com");
     const certs = certsServer(issuer.jwks);
