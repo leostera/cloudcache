@@ -378,3 +378,208 @@ pub fn read_file_range(path: &Path, offset: u64, count: u32) -> Result<Vec<u8>> 
     file.read_exact_at(&mut buf, offset)?;
     Ok(buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use http_body_util::Full;
+    use hyper::body::{Bytes, Incoming};
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+    use tokio::sync::Barrier;
+
+    use super::{BlobStore, FileInBlob, HttpAuth};
+    use crate::manifest::{BlobEncoding, BlobHash};
+
+    async fn serve_blobs(blobs: HashMap<String, Vec<u8>>) -> String {
+        let blobs = Arc::new(blobs);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let map = blobs.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let map = map.clone();
+                        async move {
+                            let hex = req.uri().path().strip_prefix("/b/").unwrap_or("");
+                            let resp = match map.get(hex) {
+                                Some(body) => Response::new(Full::new(Bytes::from(body.clone()))),
+                                None => {
+                                    let mut r =
+                                        Response::new(Full::new(Bytes::from_static(b"missing")));
+                                    *r.status_mut() = StatusCode::NOT_FOUND;
+                                    r
+                                }
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn eviction_never_deletes_concurrently_refetched_pinned_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut remote_blobs = HashMap::new();
+        let mut smalls = Vec::new();
+        for id in 0..620u32 {
+            let mut raw = vec![(id & 0xff) as u8; 1024];
+            raw[0..4].copy_from_slice(&id.to_le_bytes());
+            let hash = BlobHash(*blake3::hash(&raw).as_bytes());
+            remote_blobs.insert(hash.to_hex(), raw.clone());
+            smalls.push((hash, raw));
+        }
+        let big_raw = vec![0xA5u8; 600 * 1024];
+        let big_hash = BlobHash(*blake3::hash(&big_raw).as_bytes());
+        remote_blobs.insert(big_hash.to_hex(), big_raw.clone());
+        let url = serve_blobs(remote_blobs).await;
+
+        let store = Arc::new(
+            BlobStore::new(
+                tmp.path().join("cache"),
+                620 * 1024,
+                Some(url),
+                &HttpAuth::default(),
+            )
+            .unwrap(),
+        );
+
+        for round in 0..3usize {
+            // Fill the cache with all 200 small blobs in order so the last ones sit at the tail
+            // of the eviction list when the large blob triggers bulk eviction.
+            for (hash, raw) in &smalls {
+                store
+                    .read_slice(
+                        FileInBlob {
+                            blob: *hash,
+                            encoding: BlobEncoding::Raw,
+                            blob_offset: 0,
+                            size: raw.len() as u64,
+                        },
+                        0,
+                        16,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let readers = 8usize;
+            let barrier = Arc::new(Barrier::new(readers + 1));
+            let mut handles = Vec::new();
+
+            // Evictor: fetches the large blob, evicting all 200 small blobs in one batch.
+            let store_e = store.clone();
+            let b_e = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                b_e.wait().await;
+                store_e
+                    .read_slice(
+                        FileInBlob {
+                            blob: big_hash,
+                            encoding: BlobEncoding::Raw,
+                            blob_offset: 0,
+                            size: (600 * 1024) as u64,
+                        },
+                        0,
+                        64,
+                    )
+                    .await
+                    .unwrap();
+            }));
+
+            // Concurrent readers wait until `evict_over` has popped the batch out of `lru`
+            // (local_blob_count drops from 200 -> 1) and immediately re-fetch & pin blobs near
+            // the tail of the eviction batch while `remove_evicted` is still unlinking earlier ones.
+            for t in 0..readers {
+                let store_s = store.clone();
+                let b_s = barrier.clone();
+                let smalls_c = smalls.clone();
+                handles.push(tokio::spawn(async move {
+                    b_s.wait().await;
+                    while store_s.local_blob_count() >= 620 {
+                        tokio::task::yield_now().await;
+                    }
+                    let idx = 599 - ((t + round) % 20);
+                    let (hash, expected) = &smalls_c[idx];
+                    let got = store_s
+                        .read_slice(
+                            FileInBlob {
+                                blob: *hash,
+                                encoding: BlobEncoding::Raw,
+                                blob_offset: 0,
+                                size: expected.len() as u64,
+                            },
+                            0,
+                            expected.len() as u32,
+                        )
+                        .await
+                        .expect("pinned read_slice must not fail with ENOENT during concurrent eviction");
+                    assert_eq!(got, *expected);
+                }));
+            }
+
+            for h in handles {
+                h.await.unwrap();
+            }
+            // After evictor and readers both complete, every blob tracked by the LRU must exist
+            // on disk (remove_evicted must never unlink a blob that was concurrently re-fetched).
+            let on_disk = smalls
+                .iter()
+                .filter(|(h, _)| store.path_for(h).exists())
+                .count()
+                + usize::from(store.path_for(&big_hash).exists());
+            assert_eq!(
+                on_disk,
+                store.local_blob_count(),
+                "round {round}: LRU tracks {} blobs, but only {on_disk} exist on disk (stale eviction unlinked a re-fetched blob)",
+                store.local_blob_count()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_store_bytes_for_same_blob_never_races_on_temp_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            BlobStore::new(
+                tmp.path().join("cache"),
+                64 * 1024 * 1024,
+                None,
+                &HttpAuth::default(),
+            )
+            .unwrap(),
+        );
+
+        for i in 0..20u8 {
+            let payload = vec![i.wrapping_add(1); 64 * 1024];
+            let expected_hash = BlobHash(*blake3::hash(&payload).as_bytes());
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let s = store.clone();
+                let data = payload.clone();
+                handles.push(tokio::spawn(async move { s.store_bytes(data).await }));
+            }
+            for h in handles {
+                let hash = h
+                    .await
+                    .unwrap()
+                    .expect("concurrent store_bytes for identical content must not fail");
+                assert_eq!(hash, expected_hash);
+            }
+            let on_disk = std::fs::read(store.path_for(&expected_hash)).unwrap();
+            assert_eq!(on_disk, payload);
+        }
+    }
+}
